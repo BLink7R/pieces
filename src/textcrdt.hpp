@@ -30,6 +30,10 @@ protected:
 		(void)op;
 		return false;
 	}
+	virtual std::unique_ptr<Operation> exportFormatOp(const StoredRangeOp &) const
+	{
+		return nullptr;
+	}
 	virtual void redoRangeFormat(StoredRangeOp *op)
 	{
 		(void)op;
@@ -65,7 +69,7 @@ public:
 	TextCRDT(TextCRDT &&) = default;
 	TextCRDT &operator=(TextCRDT &&) = delete;
 
-	~TextCRDT() = default;
+	virtual ~TextCRDT() = default;
 
 	// TODO: remove this function
 	static TextCRDT fork(const TextCRDT &other)
@@ -269,6 +273,13 @@ public:
 					res.push_back(std::make_unique<Deletion>(replica.id, i, left_anchor.toAnchor(), right_anchor.toAnchor()));
 					break;
 				}
+				case OperationType::RangeFormat:
+				{
+					auto op = exportFormatOp(*static_cast<const StoredRangeOp *>(stored));
+					if (op)
+						res.push_back(std::move(op));
+					break;
+				}
 				case OperationType::Undo:
 				{
 					const auto *undo = static_cast<const StoredUndo *>(stored);
@@ -286,6 +297,14 @@ public:
 				}
 			}
 		}
+		// Replica iteration order is unrelated to dependencies. Lamport order puts
+		// insertions before ranges referencing them and targets before undo/redo.
+		std::sort(res.begin(), res.end(), [](const auto &a, const auto &b)
+		{
+			if (a->stamp != b->stamp)
+				return a->stamp < b->stamp;
+			return a->replica < b->replica;
+		});
 		return res;
 	}
 

@@ -13,6 +13,17 @@ public:
 	using LeafNodeT = typename Base::LeafNodeT;
 
 	RangeTree() = default;
+	RangeTree(const RangeTree &) = delete;
+	RangeTree &operator=(const RangeTree &) = delete;
+	RangeTree &operator=(RangeTree &&) = delete;
+
+	RangeTree(RangeTree &&other) : RangeTree()
+	{
+		std::swap(this->root, other.root);
+		std::swap(this->first, other.first);
+		std::swap(this->last, other.last);
+		std::swap(this->sz, other.sz);
+	}
 	~RangeTree() = default;
 
 	// should ganrantee left.anchor < right.anchor

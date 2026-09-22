@@ -2,18 +2,18 @@
 
 #include "textcrdt.hpp"
 
-// Rich text CRDT: plain text core (TextCRDT) + format support.
-// FormatProvider is a compile-time policy providing:
-//   - styleKey(name) -> int                       (name -> key, -1 if unknown)
-//   - style(key) -> RangeTree<4>&                 (per-style range tag tree)
-//   - getDefaultValue<T>(name) -> T               (default style value)
-//   - apply(Doc*, const Operation&) -> bool       (dispatch a remote RangeFormat op)
-template <typename FormatProvider, typename CharT = char>
+#include <type_traits>
+#include <unordered_map>
+
+// Value has snapshot semantics: copies must not observe external mutation.
+// Keys, defaults, schema validation and value codecs belong to the caller.
+template <typename Value, typename CharT = char>
 class RichTextCRDT : public TextCRDT<CharT>
 {
 private:
 	using Base = TextCRDT<CharT>;
-	FormatProvider format_provider;
+	static_assert(std::is_copy_constructible_v<Value>, "Style values must be copy constructible");
+	std::unordered_map<StyleKey, std::unique_ptr<RangeTree<4>>> styles;
 
 	void redoFormat(StoredRangeOp *target)
 	{
@@ -133,7 +133,15 @@ private:
 protected:
 	bool applyFormatOp(const Operation &op) override
 	{
-		return format_provider.apply(this, op);
+		const auto *format_op = dynamic_cast<const Formatting<Value> *>(&op);
+		return format_op != nullptr && format(*format_op);
+	}
+
+	std::unique_ptr<Operation> exportFormatOp(const StoredRangeOp &op) const override
+	{
+		const auto &stored = static_cast<const StoredFormat<Value> &>(op);
+		return std::make_unique<Formatting<Value>>(stored.replica->id, stored.stamp,
+			stored.key, FormatRange(stored.left->anchor.toAnchor(), stored.right->anchor.toAnchor()), stored.value);
 	}
 
 	void redoRangeFormat(StoredRangeOp *op) override
@@ -168,10 +176,6 @@ public:
 	{
 	}
 
-	auto &formatProvider()
-	{
-		return format_provider;
-	}
 
 	// insert an atomic size-1 paragraph head (describes paragraph attributes)
 	bool insertParagraphHead(const ParagraphHeadInsert &op)
@@ -187,37 +191,33 @@ public:
 		return insertObjectImpl<StoredInlineObject<CharT>>(op.replica, op.stamp, op.anchor, op.id);
 	}
 
-	template <typename T>
-	T style(typename Base::Iterator it, std::string style_name) const
+	std::optional<Value> explicitStyle(typename Base::Iterator it, StyleKey key) const
 	{
-		int style_key = format_provider.styleKey(style_name);
-		if (style_key < 0)
-			return T{};
-		StoredRangeOp *op = it->styles[style_key];
+		StoredRangeOp *op = it->styles[key];
 		if (op == nullptr)
-			return format_provider.template getDefaultValue<T>(style_name);
-		return static_cast<StoredFormat<T> *>(op)->value;
+			return std::nullopt;
+		return static_cast<const StoredFormat<Value> *>(op)->value;
 	}
 
-	template <typename RangeType, typename T>
-	bool format(const Formatting<RangeType, T> &op)
+	bool format(const Formatting<Value> &op)
 	{
-		int style_key = format_provider.styleKey(op.key);
-		if (style_key < 0)
-			return false; // invalid style
-		if (op.range.begin == op.range.end)
-			return false; // no-op
+		if (!op.range.begin.isReversed() || op.range.end.isNull())
+			return false;
 		auto begin = Base::toStored(op.range.begin);
 		auto end = Base::toStored(op.range.end);
 		if (begin.seg == nullptr || end.seg == nullptr)
-			return false; // invalid anchor
+			return false;
+		if (Base::piece_tree.historyOffset(begin) >= Base::piece_tree.historyOffset(end))
+			return false; // empty or reversed range
 
-		StoredFormat<T> *stored_op = Base::template storeOp<StoredFormat<T>>(op.replica, op.stamp, style_key, op.value);
+		auto *stored_op = Base::template storeOp<StoredFormat<Value>>(op.replica, op.stamp, op.key, op.value);
 		if (!stored_op)
 			return false; // duplicate operation
 
-		auto style_tree = format_provider.style(stored_op->key);
-		auto [left_it, right_it] = style_tree.apply(
+		auto &tree = styles[op.key];
+		if (!tree)
+			tree = std::make_unique<RangeTree<4>>();
+		auto [left_it, right_it] = tree->apply(
 			RangeTag(true, begin, stored_op), RangeTag(false, end, stored_op), Base::piece_tree);
 		stored_op->left = &*left_it;
 		stored_op->right = &*right_it;

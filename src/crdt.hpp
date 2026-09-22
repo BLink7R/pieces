@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <string>
+#include <optional>
+#include <utility>
 
 #include <stduuid/uuid.h>
 
@@ -50,6 +52,7 @@ struct Operation
 	uint32_t stamp;
 	OperationType type;
 
+	virtual ~Operation() = default;
 	Operation() = default;
 	Operation(const ReplicaID &replica, uint32_t stamp, OperationType type)
 		: replica(replica), stamp(stamp), type(type) {}
@@ -167,16 +170,32 @@ struct Deletion : public Operation
 		: Operation(replica, stamp, OperationType::Delete), range(range) {}
 };
 
-template <typename RangeType, typename T>
+using StyleKey = int;
+
+// The anchor directions carry the boundary semantics, including on the wire.
+struct FormatRange
+{
+	Anchor begin;
+	Anchor end;
+
+	FormatRange() = default;
+	FormatRange(const Anchor &begin, const Anchor &end) : begin(begin), end(end) {}
+	FormatRange(const OpenedRange &range) : begin(range.begin), end(range.end) {}
+	FormatRange(const ClosedRange &range) : begin(range.begin), end(range.end) {}
+};
+
+// All formatting operations in a document use the same Value type.
+// nullopt is an explicit clear operation, not a missing operation or a null Value.
+template <typename Value>
 struct Formatting : public Operation
 {
-	RangeType range;
-	std::string key;
-	T value;
+	FormatRange range;
+	StyleKey key;
+	std::optional<Value> value;
 
-	Formatting() = default;
-	Formatting(const ReplicaID &replica, uint32_t stamp, std::string key, const RangeType &range, T value)
-		: Operation(replica, stamp, OperationType::RangeFormat), key(std::move(key)), range(range), value(std::move(value)) {}
+	Formatting(const ReplicaID &replica, uint32_t stamp, StyleKey key,
+		const FormatRange &range, std::optional<Value> value)
+		: Operation(replica, stamp, OperationType::RangeFormat), range(range), key(key), value(std::move(value)) {}
 };
 
 // one replica can only undo/redo its operation, so only one stamp is needed.

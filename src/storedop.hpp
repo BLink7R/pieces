@@ -238,10 +238,10 @@ struct StoredDeletion : public StoredRangeOp
 template <typename T>
 struct StoredFormat : public StoredRangeOp
 {
-	int key;
-	T value;
+	StyleKey key;
+	std::optional<T> value;
 
-	StoredFormat(int key, T value)
+	StoredFormat(StyleKey key, std::optional<T> value)
 		: StoredRangeOp(), key(key), value(std::move(value)) {}
 
 	int styleType() const override

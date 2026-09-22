@@ -10,4 +10,6 @@ Current CRDT implementations for text editing often share a common shortcoming, 
 - **History Tracking**: Each tag records its belonging operation and references the newest operation that is older than it.
 - **Performance**: The complexity of range formatting, as well as undo/redo operations, is linear.
 
-The project is in early state, the demo will be coming soon.
+The project is in an early state. A CodeMirror demo is available in `examples/pieces-codemirror`.
+
+See [format values and API migration](format-values.md) for integer style keys, document-level value types, clearing styles, and synchronization.

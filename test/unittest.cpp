@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include "../wasm/richtext.hpp"
+#include <variant>
 
 #include "simpletext.hpp"
 #include "text.hpp"
@@ -120,58 +122,56 @@ TEST(PlainTextTest, OldTag)
 
 TEST(RichTextTest, Undo)
 {
-	RichText<TestFormatProvider> doc;
-	doc.formatProvider().addStyle("intStyle", -1);
+	RichText<int> doc;
 	std::string text = "12345678901234567890";
 	doc.insert(0, text);
 
-	doc.apply(Formatting<OpenedRange, int>(doc.replicaID(), 8, "intStyle", doc.toOpenedRange(6, 8), 2));
-	doc.apply(Formatting<OpenedRange, int>(doc.replicaID(), 9, "intStyle", doc.toOpenedRange(12, 14), 3));
-	doc.apply(Formatting<OpenedRange, int>(doc.replicaID(), 10, "intStyle", doc.toOpenedRange(5, 15), 4));
+	doc.apply(Formatting<int>(doc.replicaID(), 8, 42, doc.toOpenedRange(6, 8), 2));
+	doc.apply(Formatting<int>(doc.replicaID(), 9, 42, doc.toOpenedRange(12, 14), 3));
+	doc.apply(Formatting<int>(doc.replicaID(), 10, 42, doc.toOpenedRange(5, 15), 4));
 
 	// covered op
-	doc.apply(Formatting<OpenedRange, int>(generateReplicaID(), 7, "intStyle", doc.toOpenedRange(7, 13), 1));
+	doc.apply(Formatting<int>(generateReplicaID(), 7, 42, doc.toOpenedRange(7, 13), 1));
 
 	doc.undoSpecific(OperationID(doc.replicaID(), 10));
 
-	EXPECT_EQ(doc.style<int>("intStyle", 5), -1);
-	EXPECT_EQ(doc.style<int>("intStyle", 6), 2);
-	EXPECT_EQ(doc.style<int>("intStyle", 7), 2);
-	EXPECT_EQ(doc.style<int>("intStyle", 8), 1);
-	EXPECT_EQ(doc.style<int>("intStyle", 9), 1);
-	EXPECT_EQ(doc.style<int>("intStyle", 10), 1);
-	EXPECT_EQ(doc.style<int>("intStyle", 11), 1);
-	EXPECT_EQ(doc.style<int>("intStyle", 12), 3);
-	EXPECT_EQ(doc.style<int>("intStyle", 13), 3);
-	EXPECT_EQ(doc.style<int>("intStyle", 14), -1);
+	EXPECT_EQ(doc.explicitStyle(42, 5).value_or(-1), -1);
+	EXPECT_EQ(doc.explicitStyle(42, 6).value_or(-1), 2);
+	EXPECT_EQ(doc.explicitStyle(42, 7).value_or(-1), 2);
+	EXPECT_EQ(doc.explicitStyle(42, 8).value_or(-1), 1);
+	EXPECT_EQ(doc.explicitStyle(42, 9).value_or(-1), 1);
+	EXPECT_EQ(doc.explicitStyle(42, 10).value_or(-1), 1);
+	EXPECT_EQ(doc.explicitStyle(42, 11).value_or(-1), 1);
+	EXPECT_EQ(doc.explicitStyle(42, 12).value_or(-1), 3);
+	EXPECT_EQ(doc.explicitStyle(42, 13).value_or(-1), 3);
+	EXPECT_EQ(doc.explicitStyle(42, 14).value_or(-1), -1);
 }
 
 TEST(RichTextTest, CoveredOp)
 {
-	RichText<TestFormatProvider> doc;
-	doc.formatProvider().addStyle("intStyle", -1);
+	RichText<int> doc;
 	std::string text = "12345678901234567890";
 	doc.insert(0, text);
 
-	doc.apply(Formatting<OpenedRange, int>(doc.replicaID(), 10, "intStyle", doc.toOpenedRange(5, 15), 3));
+	doc.apply(Formatting<int>(doc.replicaID(), 10, 42, doc.toOpenedRange(5, 15), 3));
 
 	// covered op
-	doc.apply(Formatting<OpenedRange, int>(generateReplicaID(), 5, "intStyle", doc.toOpenedRange(7, 13), 1));
+	doc.apply(Formatting<int>(generateReplicaID(), 5, 42, doc.toOpenedRange(7, 13), 1));
 
 	doc.undoSpecific(OperationID(doc.replicaID(), 10));
 
-	EXPECT_EQ(doc.style<int>("intStyle", 5), -1);
-	EXPECT_EQ(doc.style<int>("intStyle", 6), -1);
-	EXPECT_EQ(doc.style<int>("intStyle", 7), 1);
-	EXPECT_EQ(doc.style<int>("intStyle", 12), 1);
-	EXPECT_EQ(doc.style<int>("intStyle", 13), -1);
-	EXPECT_EQ(doc.style<int>("intStyle", 14), -1);
+	EXPECT_EQ(doc.explicitStyle(42, 5).value_or(-1), -1);
+	EXPECT_EQ(doc.explicitStyle(42, 6).value_or(-1), -1);
+	EXPECT_EQ(doc.explicitStyle(42, 7).value_or(-1), 1);
+	EXPECT_EQ(doc.explicitStyle(42, 12).value_or(-1), 1);
+	EXPECT_EQ(doc.explicitStyle(42, 13).value_or(-1), -1);
+	EXPECT_EQ(doc.explicitStyle(42, 14).value_or(-1), -1);
 }
 
 TEST(RichTextTest, InlineObject)
 {
 	const std::string obj_marker = "\xFF";
-	RichText<TestFormatProvider> text;
+	RichText<int> text;
 	text.insert(0, "hello");
 	text.insertObject(5, "obj1");
 	text.insert(6, " world");
@@ -192,11 +192,11 @@ TEST(RichTextTest, InlineObject)
 TEST(RichTextTest, InlineObjectSync)
 {
 	const std::string obj_marker = "\xFF";
-	RichText<TestFormatProvider> a;
+	RichText<int> a;
 	a.insert(0, "hello");
 	a.insertObject(5, "img1");
 
-	RichText<TestFormatProvider> b(a.origin());
+	RichText<int> b(a.origin());
 	b.apply(a.diff(b.frontline()));
 	EXPECT_EQ(b.toString(), "hello" + obj_marker);
 
@@ -250,7 +250,7 @@ TEST(PlainTextTest, Utf16Sync)
 TEST(RichTextTest, ParagraphHead)
 {
 	const std::string nl = "\n";
-	RichText<TestFormatProvider> doc;
+	RichText<int> doc;
 	doc.insert(0, "first paragraph");
 	// insert a paragraph head at the start of the document
 	doc.insertParagraphHead(0);
@@ -265,11 +265,11 @@ TEST(RichTextTest, ParagraphHead)
 TEST(RichTextTest, ParagraphHeadSync)
 {
 	const std::string nl = "\n";
-	RichText<TestFormatProvider> a;
+	RichText<int> a;
 	a.insert(0, "para text");
 	a.insertParagraphHead(0);
 
-	RichText<TestFormatProvider> b(a.origin());
+	RichText<int> b(a.origin());
 	b.apply(a.diff(b.frontline()));
 	EXPECT_EQ(b.toString(), nl + "para text");
 
@@ -279,4 +279,207 @@ TEST(RichTextTest, ParagraphHeadSync)
 	EXPECT_EQ(b.toString(), "para text");
 	a.apply(b.diff(a.frontline()));
 	EXPECT_EQ(a.toString(), "para text");
+}
+
+
+TEST(RichTextValueTest, SparseIntegerKeysAndOwnedVariantValues)
+{
+	WasmRichText doc;
+	doc.insert(0, u"abcdef");
+	EXPECT_FALSE(doc.explicitStyle(7, 0));
+	ASSERT_NE(doc.format(-7, 0, 4, WasmStyleValue(true)), 0u);
+	ASSERT_NE(doc.format(1000000, 1, 5, WasmStyleValue(std::string("serif"))), 0u);
+	ASSERT_NE(doc.format(0, 2, 6, WasmStyleValue(12.5)), 0u);
+	EXPECT_EQ(std::get<bool>(*doc.explicitStyle(-7, 2)), true);
+	EXPECT_EQ(std::get<std::string>(*doc.explicitStyle(1000000, 2)), "serif");
+	EXPECT_EQ(std::get<double>(*doc.explicitStyle(0, 2)), 12.5);
+	auto snapshot = doc.explicitStyle(1000000, 2);
+	std::get<std::string>(*snapshot) = "changed";
+	EXPECT_EQ(std::get<std::string>(*doc.explicitStyle(1000000, 2)), "serif");
+	EXPECT_FALSE(doc.explicitStyle(-7, 5));
+	EXPECT_FALSE(doc.explicitStyle(0, 6));
+	EXPECT_EQ(doc.format(0, 4, 3, WasmStyleValue(false)), 0u);
+	EXPECT_EQ(doc.clearStyle(0, 0, 7), 0u);
+}
+
+TEST(RichTextValueTest, ClearIsUndoableAndDistinctFromNullValue)
+{
+	using Value = std::variant<std::monostate, std::string>;
+	RichText<Value> doc;
+	doc.insert(0, "abcdef");
+	doc.format(9, 0, 6, Value(std::string("red")));
+	doc.format(9, 1, 5, Value(std::string("blue")));
+	doc.clearStyle(9, 2, 4);
+	EXPECT_FALSE(doc.explicitStyle(9, 2));
+	EXPECT_EQ(std::get<std::string>(*doc.explicitStyle(9, 1)), "blue");
+	doc.undo();
+	EXPECT_EQ(std::get<std::string>(*doc.explicitStyle(9, 2)), "blue");
+	doc.redo();
+	EXPECT_FALSE(doc.explicitStyle(9, 2));
+	doc.undo();
+	doc.undo();
+	EXPECT_EQ(std::get<std::string>(*doc.explicitStyle(9, 2)), "red");
+	doc.format(9, 2, 4, Value(std::monostate{}));
+	EXPECT_FALSE(doc.canRedo());
+	ASSERT_TRUE(doc.explicitStyle(9, 2));
+	EXPECT_TRUE(std::holds_alternative<std::monostate>(*doc.explicitStyle(9, 2)));
+}
+
+TEST(RichTextValueTest, FormatClearAndUndoRoundTrip)
+{
+	WasmRichText a;
+	a.insert(0, u"abcdef");
+	WasmRichText b(a.origin());
+	b.apply(a.diff());
+	a.format(2, 0, 6, WasmStyleValue(std::string("red")));
+	b.apply(a.diff(b.frontline()));
+	ASSERT_TRUE(b.explicitStyle(2, 2));
+	EXPECT_EQ(std::get<std::string>(*b.explicitStyle(2, 2)), "red");
+	b.format(2, 1, 5, WasmStyleValue(std::string("blue")));
+	a.apply(b.diff(a.frontline()));
+	a.clearStyle(2, 2, 4);
+	b.apply(a.diff(b.frontline()));
+	EXPECT_FALSE(b.explicitStyle(2, 2));
+	a.undo();
+	b.apply(a.diff(b.frontline()));
+	EXPECT_EQ(std::get<std::string>(*b.explicitStyle(2, 2)), "blue");
+	a.redo();
+	b.apply(a.diff(b.frontline()));
+	EXPECT_FALSE(b.explicitStyle(2, 2));
+	WasmRichText fresh(a.origin());
+	fresh.apply(a.diff());
+	EXPECT_EQ(fresh.toString(), a.toString());
+	for (size_t i = 0; i < a.size(); ++i)
+		EXPECT_EQ(fresh.explicitStyle(2, i), a.explicitStyle(2, i));
+	EXPECT_TRUE(fresh.diff(a.frontline()).empty());
+	// Duplicate application is harmless.
+	fresh.apply(a.diff());
+	for (size_t i = 0; i < a.size(); ++i)
+		EXPECT_EQ(fresh.explicitStyle(2, i), a.explicitStyle(2, i));
+}
+
+TEST(RichTextValueTest, ConcurrentFormatsAndClearConverge)
+{
+	RichText<int> a;
+	a.insert(0, "abcdefghij");
+	a.format(17, 0, 10, 1);
+	RichText<int> b(a.origin());
+	b.apply(a.diff());
+	a.format(17, 1, 8, 2);
+	b.clearStyle(17, 3, 9);
+	auto from_a = a.diff(b.frontline());
+	auto from_b = b.diff(a.frontline());
+	a.apply(from_b);
+	b.apply(from_a);
+	for (size_t i = 0; i < a.size(); ++i)
+		EXPECT_EQ(a.explicitStyle(17, i), b.explicitStyle(17, i));
+	a.undo();
+	b.apply(a.diff(b.frontline()));
+	for (size_t i = 0; i < a.size(); ++i)
+		EXPECT_EQ(a.explicitStyle(17, i), b.explicitStyle(17, i));
+	b.undo();
+	a.apply(b.diff(a.frontline()));
+	for (size_t i = 0; i < a.size(); ++i)
+	{
+		EXPECT_EQ(a.explicitStyle(17, i), 1);
+		EXPECT_EQ(b.explicitStyle(17, i), 1);
+	}
+}
+
+TEST(RichTextValueTest, BoundaryDirectionsSurviveSync)
+{
+	RichText<int> a;
+	a.insert(0, "abcd");
+	a.format<OpenedRange>(1, 1, 3, 10);
+	a.format<ClosedRange>(2, 1, 3, 20);
+	RichText<int> b(a.origin());
+	b.apply(a.diff());
+	auto ops = b.diff();
+	int formats = 0;
+	for (const auto &op : ops)
+	{
+		if (op->type != OperationType::RangeFormat) continue;
+		const auto *fmt = dynamic_cast<const Formatting<int> *>(op.get());
+		ASSERT_NE(fmt, nullptr);
+		EXPECT_TRUE(fmt->range.begin.isReversed());
+		EXPECT_EQ(fmt->range.end.isReversed(), fmt->key == 1);
+		++formats;
+	}
+	EXPECT_EQ(formats, 2);
+	b.insert(3, "X");
+	a.apply(b.diff(a.frontline()));
+	EXPECT_EQ(a.toString(), b.toString());
+	for (size_t i = 0; i < a.size(); ++i)
+		for (int key : {1, 2})
+			EXPECT_EQ(a.explicitStyle(key, i), b.explicitStyle(key, i));
+}
+
+TEST(RichTextValueTest, RejectsWrongValueTypeWithoutConsumingOperation)
+{
+	RichText<int> doc;
+	doc.insert(0, "abcd");
+	auto replica = generateReplicaID();
+	auto range = doc.toOpenedRange(0, 3);
+	Formatting<std::string> wrong(replica, 10, 5, range, std::string("wrong"));
+	EXPECT_FALSE(doc.apply(wrong));
+	EXPECT_FALSE(doc.explicitStyle(5, 1));
+	Formatting<int> right(replica, 10, 5, range, 42);
+	EXPECT_TRUE(doc.apply(right));
+	EXPECT_EQ(doc.explicitStyle(5, 1), 42);
+}
+
+TEST(RichTextValueTest, RepeatedRangeTreeSplitsAndReverseUndo)
+{
+	RichText<int> doc;
+	doc.insert(0, std::string(200, 'a'));
+	for (int i = 0; i < 80; ++i)
+		ASSERT_NE(doc.format(400, i, 200 - i, i), 0u);
+	for (int i = 0; i < 200; ++i)
+		EXPECT_EQ(doc.explicitStyle(400, i), std::min({i, 199 - i, 79}));
+	for (int i = 79; i >= 0; --i)
+	{
+		doc.undo();
+		if (i == 0)
+			EXPECT_FALSE(doc.explicitStyle(400, 100));
+		else
+			EXPECT_EQ(doc.explicitStyle(400, 100), i - 1);
+	}
+}
+
+TEST(RichTextValueTest, ValueNeedsNeitherDefaultConstructionNorEquality)
+{
+	struct Value
+	{
+		int data;
+		explicit Value(int data) : data(data) {}
+	};
+	RichText<Value> doc;
+	doc.insert(0, "abc");
+	doc.format(1, 0, 3, Value(7));
+	EXPECT_EQ(doc.explicitStyle(1, 1)->data, 7);
+	doc.clearStyle(1, 0, 3);
+	EXPECT_FALSE(doc.explicitStyle(1, 1));
+	doc.undo();
+	EXPECT_EQ(doc.explicitStyle(1, 1)->data, 7);
+	RichText<Value> other(doc.origin());
+	other.apply(doc.diff());
+	EXPECT_EQ(other.explicitStyle(1, 1)->data, 7);
+}
+
+TEST(RichTextValueTest, SnapshotOrdersCrossReplicaDependencies)
+{
+	RichText<int> source;
+	const auto text_replica = *uuids::uuid::from_string("00000000-0000-0000-0000-000000000002");
+	const auto format_replica = *uuids::uuid::from_string("00000000-0000-0000-0000-000000000001");
+	ASSERT_TRUE(source.apply(Insertion<char>(text_replica, 2, source.toAnchor(0), "abc")));
+	ASSERT_TRUE(source.apply(Formatting<int>(format_replica, 3, 8, source.toOpenedRange(0, 3), 99)));
+	// Numeric replica ordering would put formatting before the text it references.
+	auto snapshot = source.diff();
+	ASSERT_EQ(snapshot.size(), 2u);
+	EXPECT_EQ(snapshot[0]->type, OperationType::Insert);
+	EXPECT_EQ(snapshot[1]->type, OperationType::RangeFormat);
+	RichText<int> target(source.origin());
+	target.apply(snapshot);
+	EXPECT_EQ(target.toString(), "abc");
+	EXPECT_EQ(target.explicitStyle(8, 1), 99);
 }
