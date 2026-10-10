@@ -282,13 +282,10 @@ template <typename Value, typename CharT>
 template <typename RangeType>
 size_t RichText<Value, CharT>::format(StyleKey key, size_t begin, size_t end, const Value &value)
 {
-	static_assert(std::is_same_v<RangeType, OpenedRange> || std::is_same_v<RangeType, ClosedRange>);
+	static_assert(std::is_same_v<RangeType, OpenedRange>, "Style ranges must be opened");
 	if (begin >= end || end > size())
 		return 0;
-	if constexpr (std::is_same_v<RangeType, ClosedRange>)
-		return format(key, toClosedRange(begin, end), value);
-	else
-		return format(key, toOpenedRange(begin, end), value);
+	return format(key, toOpenedRange(begin, end), value);
 }
 
 template <typename Value, typename CharT>
@@ -306,13 +303,10 @@ template <typename Value, typename CharT>
 template <typename RangeType>
 size_t RichText<Value, CharT>::clearStyle(StyleKey key, size_t begin, size_t end)
 {
-	static_assert(std::is_same_v<RangeType, OpenedRange> || std::is_same_v<RangeType, ClosedRange>);
+	static_assert(std::is_same_v<RangeType, OpenedRange>, "Style ranges must be opened");
 	if (begin >= end || end > size())
 		return 0;
-	if constexpr (std::is_same_v<RangeType, ClosedRange>)
-		return clearStyle(key, toClosedRange(begin, end));
-	else
-		return clearStyle(key, toOpenedRange(begin, end));
+	return clearStyle(key, toOpenedRange(begin, end));
 }
 
 template <typename Value, typename CharT>

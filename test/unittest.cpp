@@ -391,7 +391,7 @@ TEST(RichTextValueTest, BoundaryDirectionsSurviveSync)
 	RichText<int> a;
 	a.insert(0, "abcd");
 	a.format<OpenedRange>(1, 1, 3, 10);
-	a.format<ClosedRange>(2, 1, 3, 20);
+	a.format<OpenedRange>(2, 1, 3, 20);
 	RichText<int> b(a.origin());
 	b.apply(a.diff());
 	auto ops = b.diff();
@@ -402,7 +402,7 @@ TEST(RichTextValueTest, BoundaryDirectionsSurviveSync)
 		const auto *fmt = dynamic_cast<const Formatting<int> *>(op.get());
 		ASSERT_NE(fmt, nullptr);
 		EXPECT_TRUE(fmt->range.begin.isReversed());
-		EXPECT_EQ(fmt->range.end.isReversed(), fmt->key == 1);
+		EXPECT_TRUE(fmt->range.end.isReversed());
 		++formats;
 	}
 	EXPECT_EQ(formats, 2);

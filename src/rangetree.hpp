@@ -55,16 +55,18 @@ protected:
 			size_t a_offset = piece_tree.historyOffset(a.anchor);
 			if (a_offset != history_offset)
 				return a_offset < history_offset;
+			// Each tree uses one range kind: opened for styles, closed for deletions.
+			// Opened endpoints are all reversed; for closed ranges, right-before-left
+			// also orders normal anchors before reversed anchors at equal positions.
 			// new right tag-----  -----new left tag
 			// old right tag--- |  | ---old left tag
 			//  (prev piece]  | |  | |  [next piece)
 			// -------------------------- covered old range op
 			if (a.is_left != b.is_left)
 				return b.is_left;
-			else if (a.is_left)
+			if (a.is_left)
 				return *b.cur < *a.cur;
-			else
-				return *a.cur < *b.cur;
+			return *a.cur < *b.cur;
 		});
 		return it;
 	}

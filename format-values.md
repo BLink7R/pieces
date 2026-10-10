@@ -30,10 +30,12 @@ doc.undo(); // restores serif
 A single-type document can simply use `RichText<int>` or `RichText<MyValue>`.
 The API returns operation stamps, as before; zero indicates a rejected edit.
 Offset ranges are half-open `[begin, end)` and must be nonempty and in bounds.
-`format<OpenedRange>` (the default) and `format<ClosedRange>` select the existing
-anchor boundary behavior for subsequent insertions. `clearStyle` has the same
-range overloads. Anchor overloads accept `FormatRange`, including implicit
-conversion from `OpenedRange` or `ClosedRange`.
+Styles always use `OpenedRange`, so text inserted at a boundary inherits the
+styles on its left. `format<OpenedRange>` and `clearStyle<OpenedRange>` are
+supported; `ClosedRange` is reserved for deletions. Anchor overloads accept
+`FormatRange`, with implicit conversion from `OpenedRange` only. Both style
+anchors must be reversed; invalid directions are rejected before storing the
+operation, including during synchronization.
 
 ## Clear, absent, and default
 

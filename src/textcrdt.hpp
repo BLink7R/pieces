@@ -24,6 +24,9 @@ protected:
 	PieceTree<4, CharT> piece_tree;
 	RangeTree<4> deletions;
 
+	// Called after placement so range anchors reflect the inserted content.
+	virtual void inheritInsertStyles(typename PieceTree<4, CharT>::Iterator) {}
+
 	// hooks for the derived rich-text class to process RangeFormat operations
 	virtual bool applyFormatOp(const Operation &op)
 	{
@@ -351,12 +354,14 @@ public:
 			return false; // duplicate operation
 
 		segment->anchor = anchor;
-		piece_tree.insert(segment);
+		inheritInsertStyles(piece_tree.insert(segment));
 		return true;
 	}
 
 	bool del(const Deletion &op)
 	{
+		if (!op.range.begin.isReversed() || op.range.end.isReversed() || op.range.end.isNull())
+			return false; // deletions require closed boundaries
 		if (op.range.begin == op.range.end)
 			return false; // no-op
 		auto begin = toStored(op.range.begin);

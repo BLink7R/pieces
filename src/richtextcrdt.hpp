@@ -131,6 +131,28 @@ private:
 	}
 
 protected:
+	void inheritInsertStyles(typename Base::Iterator inserted) override
+	{
+		if (inserted == Base::piece_tree.begin())
+			return; // range starts are anchored before existing content
+
+		auto left = inserted;
+		--left;
+		inserted->styles = left->styles;
+		const size_t position = inserted.position().total;
+		for (const auto &[key, previous] : left->styles.toVector())
+		{
+			auto *current = previous;
+			// A normal right anchor stays before the insertion; a reversed one
+			// moves with the following content. Uncover older operations until
+			// the winning range actually contains the new piece.
+			while (current && Base::piece_tree.historyOffset(current->right->anchor) <= position)
+				current = current->right->old;
+			if (current != previous)
+				inserted->styles.set(key, current);
+		}
+	}
+
 	bool applyFormatOp(const Operation &op) override
 	{
 		const auto *format_op = dynamic_cast<const Formatting<Value> *>(&op);
@@ -201,7 +223,7 @@ public:
 
 	bool format(const Formatting<Value> &op)
 	{
-		if (!op.range.begin.isReversed() || op.range.end.isNull())
+		if (!op.range.begin.isReversed() || !op.range.end.isReversed())
 			return false;
 		auto begin = Base::toStored(op.range.begin);
 		auto end = Base::toStored(op.range.end);
@@ -239,7 +261,7 @@ private:
 			return false; // duplicate operation
 
 		segment->anchor = stored_anchor;
-		Base::piece_tree.insert(segment);
+		inheritInsertStyles(Base::piece_tree.insert(segment));
 		return true;
 	}
 };

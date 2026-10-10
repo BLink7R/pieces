@@ -1,9 +1,10 @@
 ﻿#pragma once
 
 #include <cstdint>
-#include <string>
 #include <optional>
+#include <string>
 #include <utility>
+
 
 #include <stduuid/uuid.h>
 
@@ -94,6 +95,18 @@ struct Anchor
 	}
 };
 
+// Use OpenedRange for all range styles to provide Word-like insertion behavior:
+// when the styles on either side differ, inserted text inherits the styles on
+// its left. Both endpoints use reversed anchors (before a character), so text
+// inserted at a boundary falls before the range tags, regardless of whether
+// the insertion uses a normal or reversed anchor. This extends ranges ending
+// at that boundary and excludes the new text from ranges starting there.
+//   new right tag───┐┌─────new left tag
+//   old right tag──┐││┌────old left tag
+//  (prev piece] 12 ││││ [next piece)
+// ─────────────────────────────────────────── covered old range op
+// insert pos:   ││
+//      1:normal─┘└─2:reversed
 struct OpenedRange
 {
 	Anchor begin; // reversed anchor
@@ -104,6 +117,16 @@ struct OpenedRange
 		: begin(begin), end(end) {}
 };
 
+// Use ClosedRange for deletion operations so that text inserted later at either
+// boundary remains outside the deleted range. The start uses a reversed anchor
+// (before a character), and the end uses a normal anchor (after a character),
+// preventing the deletion from extending to new content at either boundary.
+// new right tag───┐  ┌─────new left tag
+// old right tag──┐│  │┌────old left tag
+//   (prev piece] ││12││ [next piece)
+//  ─────────────────────────────────────────── covered old range op
+//  insert pos:     ││
+//         1:normal─┘└─2:reversed
 struct ClosedRange
 {
 	Anchor begin; // reversed anchor
@@ -172,7 +195,8 @@ struct Deletion : public Operation
 
 using StyleKey = int;
 
-// The anchor directions carry the boundary semantics, including on the wire.
+// Style ranges use opened boundaries; both anchors must be reversed.
+// Operation receivers validate directions, including anchors received over the wire.
 struct FormatRange
 {
 	Anchor begin;
@@ -181,7 +205,6 @@ struct FormatRange
 	FormatRange() = default;
 	FormatRange(const Anchor &begin, const Anchor &end) : begin(begin), end(end) {}
 	FormatRange(const OpenedRange &range) : begin(range.begin), end(range.end) {}
-	FormatRange(const ClosedRange &range) : begin(range.begin), end(range.end) {}
 };
 
 // All formatting operations in a document use the same Value type.
@@ -194,7 +217,7 @@ struct Formatting : public Operation
 	std::optional<Value> value;
 
 	Formatting(const ReplicaID &replica, uint32_t stamp, StyleKey key,
-		const FormatRange &range, std::optional<Value> value)
+			   const FormatRange &range, std::optional<Value> value)
 		: Operation(replica, stamp, OperationType::RangeFormat), range(range), key(key), value(std::move(value)) {}
 };
 
