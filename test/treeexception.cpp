@@ -129,3 +129,26 @@ TEST(FormatsExceptionTest, FailedUpdatesPreserveSharedStorage)
         EXPECT_TRUE(succeeded);
     }
 }
+
+TEST(FormatsExceptionTest, NoOpAndUniqueReplacementDoNotAllocate)
+{
+    StoredDeletion a, b;
+    Formats original({{1, &a}});
+    Formats shared = original;
+    auto *storage = shared.raw();
+    bool failed = false;
+    allocationsBeforeFailure = 0;
+    try { shared.set(1, &a); shared.remove(2); }
+    catch (const std::bad_alloc &) { failed = true; }
+    allocationsBeforeFailure = -1;
+    EXPECT_FALSE(failed);
+    EXPECT_EQ(shared.raw(), storage);
+    original.clear();
+    allocationsBeforeFailure = 0;
+    try { shared.set(1, &b); }
+    catch (const std::bad_alloc &) { failed = true; }
+    allocationsBeforeFailure = -1;
+    EXPECT_FALSE(failed);
+    EXPECT_EQ(shared.raw(), storage);
+    EXPECT_EQ(shared[1], &b);
+}

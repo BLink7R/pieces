@@ -41,7 +41,7 @@ inline std::size_t alignOffset(std::size_t offset, std::size_t alignment)
 	return checkedAdd(offset, (alignment - offset % alignment) % alignment);
 }
 
-// Shared immutable storage. Operation pointers are non-owning.
+// Shared storage; writes detach unless uniquely owned. Operation pointers are non-owning.
 class FormatArray
 {
 private:
@@ -250,28 +250,47 @@ public:
 	}
 
 	void set(int name, StoredRangeOp *op)
-	{ // TODO: modify when ref count == 1
-		auto style_ops = toVector(formats);
-		auto it = std::find_if(style_ops.begin(), style_ops.end(),
-							   [name](const auto &p)
-		{
-			return p.first == name;
-		});
+	{
+		const std::size_t count = size();
+		std::size_t index = 0;
+		if (formats)
+			index = std::lower_bound(formats->styleNames(), formats->styleNames() + count, name) - formats->styleNames();
+		const bool exists = index < count && formats->styleNames()[index] == name;
+		StoredRangeOp *previous = exists ? formats->formatOps()[index] : nullptr;
+		if (previous == op) return; // Same value or removal of an absent key.
 
+		if (exists && op && formats->ref_count == 1)
+		{
+			formats->formatOps()[index] = op;
+			return;
+		}
+
+		const std::size_t new_count = op ? (exists ? count : pieces_detail::checkedAdd(count, 1)) : count - 1;
+		if (new_count == 0)
+		{
+			releaseFormatArray(formats);
+			return;
+		}
+		// Allocate once; the remaining scalar copies cannot throw.
+		auto *replacement = pieces_detail::createFormatArray(new_count);
+		std::size_t out = 0;
+		for (std::size_t i = 0; i < index; ++i, ++out)
+		{
+			replacement->styleNames()[out] = formats->styleNames()[i];
+			replacement->formatOps()[out] = formats->formatOps()[i];
+		}
 		if (op)
 		{
-			if (it != style_ops.end())
-				it->second = op;
-			else
-				style_ops.emplace_back(name, op);
+			replacement->styleNames()[out] = name;
+			replacement->formatOps()[out++] = op;
 		}
-		else
+		for (std::size_t i = index + (exists ? 1 : 0); i < count; ++i, ++out)
 		{
-			if (it != style_ops.end())
-				style_ops.erase(it);
+			replacement->styleNames()[out] = formats->styleNames()[i];
+			replacement->formatOps()[out] = formats->formatOps()[i];
 		}
-
-		assign(std::move(style_ops));
+		releaseFormatArray(formats);
+		formats = replacement;
 	}
 
 	void remove(int name)
