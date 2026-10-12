@@ -22,5 +22,5 @@ add_test(NAME unit_test COMMAND unit_test)
 
 add_executable(tree_exception_test treeexception.cpp)
 target_include_directories(tree_exception_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(tree_exception_test PRIVATE GTest::gtest GTest::gtest_main)
+target_link_libraries(tree_exception_test PRIVATE GTest::gtest GTest::gtest_main stduuid)
 add_test(NAME tree_exception_test COMMAND tree_exception_test)

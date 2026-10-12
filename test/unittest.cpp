@@ -624,3 +624,59 @@ TEST(TreeLifetimeTest, EmptyTreesCanBeDestroyedAndMoved)
 	destination = std::move(source);
 	EXPECT_EQ(destination.size(), 0u);
 }
+
+TEST(FormatsTest, NormalizesBatchUpdatesAndPreservesClearOperations)
+{
+	StoredDeletion a, b;
+	StoredFormat<int> cleared(4, std::nullopt);
+	Formats formats({{4, &a}, {-3, &a}, {4, &b}, {8, &a}, {8, nullptr}, {9, nullptr}});
+	ASSERT_EQ(formats.size(), 2u);
+	EXPECT_EQ(formats.toVector().front().first, -3);
+	EXPECT_EQ(formats[4], &b);
+	formats.add({{4, &a}, {-3, nullptr}, {4, &cleared}, {7, &b}, {7, nullptr}});
+	ASSERT_EQ(formats.size(), 1u);
+	EXPECT_EQ(formats[4], &cleared);
+	formats.set(4, nullptr);
+	EXPECT_TRUE(formats.empty());
+	EXPECT_EQ(formats.raw(), nullptr);
+	formats.add({{1, nullptr}, {1, &a}});
+	EXPECT_EQ(formats[1], &a);
+}
+
+TEST(FormatsTest, SharedStorageSurvivesCopiesMovesAndReplacement)
+{
+	StoredDeletion a, b;
+	for (int count = 1; count <= 16; ++count)
+	{
+		std::vector<std::pair<int, StoredRangeOp *>> entries;
+		for (int key = 0; key < count; ++key) entries.emplace_back(key, &a);
+		Formats original(entries);
+		Formats copy = original;
+		EXPECT_EQ(original.raw(), copy.raw());
+		copy.set(0, &b);
+		EXPECT_EQ(original[0], &a);
+		EXPECT_EQ(copy[0], &b);
+		copy = copy;
+		copy = std::move(copy);
+		Formats moved(std::move(copy));
+		EXPECT_TRUE(copy.empty());
+		original.clear();
+		for (int key = 0; key < count; ++key) EXPECT_EQ(moved[key], key ? &a : &b);
+		copy = moved;
+		moved.clear();
+		EXPECT_EQ(copy[0], &b);
+	}
+}
+
+TEST(FormatsTest, LayoutChecksAlignmentAndOverflow)
+{
+	for (size_t count = 0; count < 17; ++count)
+	{
+		auto layout = pieces_detail::FormatArray::layout(count);
+		EXPECT_EQ(layout.names % alignof(int), 0u);
+		EXPECT_EQ(layout.ops % alignof(StoredRangeOp *), 0u);
+		EXPECT_GE(layout.ops, layout.names + count * sizeof(int));
+		EXPECT_EQ(layout.bytes, layout.ops + count * sizeof(StoredRangeOp *));
+	}
+	EXPECT_THROW(pieces_detail::FormatArray::layout(std::numeric_limits<size_t>::max()), std::bad_array_new_length);
+}

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -10,112 +12,116 @@
 struct StoredRangeOp;
 class Formats;
 
-namespace
+namespace pieces_detail
 {
 
-// a COW (copy-on-write) container for text format
+struct FormatLayout
+{
+	std::size_t names;
+	std::size_t ops;
+	std::size_t bytes;
+};
+
+inline std::size_t checkedAdd(std::size_t a, std::size_t b)
+{
+	if (b > std::numeric_limits<std::size_t>::max() - a)
+		throw std::bad_array_new_length();
+	return a + b;
+}
+
+inline std::size_t checkedMultiply(std::size_t a, std::size_t b)
+{
+	if (a > std::numeric_limits<std::size_t>::max() / b)
+		throw std::bad_array_new_length();
+	return a * b;
+}
+
+inline std::size_t alignOffset(std::size_t offset, std::size_t alignment)
+{
+	return checkedAdd(offset, (alignment - offset % alignment) % alignment);
+}
+
+// Shared immutable storage. Operation pointers are non-owning.
 class FormatArray
 {
 private:
-	size_t ref_count;
-	const size_t count;
-	unsigned char raw[0]; // flexible array member
+	std::size_t ref_count;
+	const std::size_t count;
 
-	FormatArray(size_t count)
-		: ref_count(1), count(count)
-	{
-	}
+	explicit FormatArray(std::size_t count) noexcept : ref_count(1), count(count) {}
 
-	int *styleNames()
-	{
-		return reinterpret_cast<int *>(raw);
-	}
-
-	const int *styleNames() const
-	{
-		return reinterpret_cast<const int *>(raw);
-	}
-
-	StoredRangeOp **formatOps()
-	{
-		constexpr std::size_t align = alignof(StoredRangeOp *);
-		std::size_t names_bytes = count * sizeof(int);
-		std::size_t padding = (align - (names_bytes % align)) % align;
-		return reinterpret_cast<StoredRangeOp **>(raw + names_bytes + padding);
-	}
-
-	StoredRangeOp *const *formatOps() const
-	{
-		constexpr std::size_t align = alignof(StoredRangeOp *);
-		std::size_t names_bytes = count * sizeof(int);
-		std::size_t padding = (align - (names_bytes % align)) % align;
-		return reinterpret_cast<StoredRangeOp *const *>(raw + names_bytes + padding);
-	}
+	int *styleNames() { return reinterpret_cast<int *>(reinterpret_cast<std::byte *>(this) + layout(count).names); }
+	const int *styleNames() const { return reinterpret_cast<const int *>(reinterpret_cast<const std::byte *>(this) + layout(count).names); }
+	StoredRangeOp **formatOps() { return reinterpret_cast<StoredRangeOp **>(reinterpret_cast<std::byte *>(this) + layout(count).ops); }
+	StoredRangeOp *const *formatOps() const { return reinterpret_cast<StoredRangeOp *const *>(reinterpret_cast<const std::byte *>(this) + layout(count).ops); }
 
 	friend class ::Formats;
 	friend FormatArray *createFormatArray(std::size_t);
 	friend void retainFormatArray(FormatArray *);
 	friend void releaseFormatArray(FormatArray *&);
+
+public:
+	static FormatLayout layout(std::size_t count)
+	{
+		const auto names = alignOffset(sizeof(FormatArray), alignof(int));
+		const auto ops = alignOffset(checkedAdd(names, checkedMultiply(count, sizeof(int))), alignof(StoredRangeOp *));
+		return {names, ops, checkedAdd(ops, checkedMultiply(count, sizeof(StoredRangeOp *)))};
+	}
 };
 
 inline FormatArray *createFormatArray(std::size_t count)
 {
-	// mem structure:
-	// 1. FormatArray header
-	// 2. `count` style names
-	// 3. padding to align pointer array
-	// 4. `count` pointers to format operations
-	constexpr std::size_t align = alignof(StoredRangeOp *);
-	std::size_t names_bytes = count * sizeof(int);
-	std::size_t padding = (align - (names_bytes % align)) % align;
-	std::size_t ops_bytes = count * sizeof(StoredRangeOp *);
-	std::size_t total_bytes = sizeof(FormatArray) + names_bytes + padding + ops_bytes;
-	unsigned char *raw = new unsigned char[total_bytes];
-	FormatArray *fa = new (raw) FormatArray(count);
+	const auto layout = FormatArray::layout(count);
+	static_assert(alignof(FormatArray) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+	static_assert(alignof(int) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+	static_assert(alignof(StoredRangeOp *) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+	auto *storage = static_cast<std::byte *>(::operator new(layout.bytes));
+	auto *fa = ::new (storage) FormatArray(count);
+	// Non-allocating placement array new starts array lifetimes without overhead.
+	::new (static_cast<void *>(storage + layout.names)) int[count]{};
+	::new (static_cast<void *>(storage + layout.ops)) StoredRangeOp *[count]{};
 	return fa;
 }
 
 inline void retainFormatArray(FormatArray *fa)
 {
-	if (fa)
-		++fa->ref_count;
+	if (fa) ++fa->ref_count;
 }
 
 inline void releaseFormatArray(FormatArray *&fa)
 {
-	if (!fa)
-		return;
+	if (!fa) return;
 	if (--fa->ref_count == 0)
 	{
-		unsigned char *raw = reinterpret_cast<unsigned char *>(fa);
+		// Both trailing arrays contain trivially destructible scalar objects.
 		fa->~FormatArray();
-		delete[] raw;
+		::operator delete(static_cast<void *>(fa));
 	}
 	fa = nullptr;
 }
 
-} // namespace
+} // namespace pieces_detail
 
 class Formats
 {
 private:
+	using FormatArray = pieces_detail::FormatArray;
 	FormatArray *formats{nullptr};
 
 	static std::vector<std::pair<int, StoredRangeOp *>>
 	toVector(const FormatArray *fa)
 	{
-		std::vector<std::pair<int, StoredRangeOp *>> result;
+		std::vector<std::pair<int, StoredRangeOp *>> result(fa ? fa->count : 0);
 		if (!fa)
 			return result;
-		result.reserve(fa->count);
 		for (std::size_t i = 0; i < fa->count; ++i)
 		{
-			result.emplace_back(fa->styleNames()[i], fa->formatOps()[i]);
+			result[i] = {fa->styleNames()[i], fa->formatOps()[i]};
 		}
 		return result;
 	}
 
-	void assign(std::vector<std::pair<int, StoredRangeOp *>> style_ops)
+	void assign(std::vector<std::pair<int, StoredRangeOp *>> &&style_ops)
 	{
 		if (style_ops.empty())
 		{
@@ -123,13 +129,29 @@ private:
 			return;
 		}
 
-		std::sort(style_ops.begin(), style_ops.end(),
+		std::stable_sort(style_ops.begin(), style_ops.end(),
 				  [](const auto &a, const auto &b)
 		{
 			return a.first < b.first;
 		});
 
-		FormatArray *fa = createFormatArray(style_ops.size());
+		// Last input wins, including nullptr (removal). Keep only unique non-null entries.
+		std::size_t written = 0;
+		for (std::size_t i = 0; i < style_ops.size();)
+		{
+			std::size_t end = i + 1;
+			while (end < style_ops.size() && style_ops[end].first == style_ops[i].first) ++end;
+			if (style_ops[end - 1].second) style_ops[written++] = style_ops[end - 1];
+			i = end;
+		}
+		style_ops.resize(written);
+		if (style_ops.empty())
+		{
+			releaseFormatArray(formats);
+			return;
+		}
+
+		FormatArray *fa = pieces_detail::createFormatArray(style_ops.size());
 		for (std::size_t i = 0; i < style_ops.size(); ++i)
 		{
 			fa->styleNames()[i] = style_ops[i].first;
@@ -257,6 +279,7 @@ public:
 		set(name, nullptr);
 	}
 
+	// Apply updates in input order; nullptr removes a key.
 	void add(std::vector<std::pair<int, StoredRangeOp *>> style_ops)
 	{
 		auto current = toVector(formats);

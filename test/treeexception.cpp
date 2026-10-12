@@ -3,6 +3,8 @@
 
 #include <new>
 #include "gb+tree.hpp"
+#include "format.hpp"
+#include "storedop.hpp"
 
 // Kept in a separate executable so fault injection cannot affect other suites.
 namespace { thread_local int allocationsBeforeFailure = -1; }
@@ -91,4 +93,39 @@ TEST(TreeExceptionTest, SequenceAllocationFailuresLeaveTreeUnchanged)
     exercise<Sequence<size_t, Value, 2>>([](auto &tree, int key, bool front) {
         tree.insertBefore(front && tree.size() ? tree.begin() : tree.end(), Value(key));
     });
+}
+
+TEST(FormatsExceptionTest, FailedUpdatesPreserveSharedStorage)
+{
+    StoredDeletion a, b;
+    for (bool batch : {false, true}) {
+        bool succeeded = false;
+        for (int budget = 0; budget < 32; ++budget) {
+            Formats original({{1, &a}, {2, &a}});
+            Formats copy = original;
+            auto *storage = original.raw();
+            bool failed = false;
+            allocationsBeforeFailure = budget;
+            try {
+                if (batch) copy.add({{1, &b}, {2, nullptr}, {3, &b}});
+                else copy.set(1, &b);
+            } catch (const std::bad_alloc &) { failed = true; }
+            allocationsBeforeFailure = -1;
+            EXPECT_EQ(original.raw(), storage);
+            EXPECT_EQ(original[1], &a);
+            EXPECT_EQ(original[2], &a);
+            if (failed) {
+                EXPECT_EQ(copy.raw(), storage);
+                EXPECT_EQ(copy.size(), 2u);
+                EXPECT_EQ(copy[1], &a);
+                EXPECT_EQ(copy[2], &a);
+            } else {
+                EXPECT_EQ(copy[1], &b);
+                EXPECT_EQ(copy[2], batch ? nullptr : &a);
+                succeeded = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(succeeded);
+    }
 }
