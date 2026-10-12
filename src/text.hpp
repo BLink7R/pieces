@@ -225,6 +225,7 @@ size_t RichText<Value, CharT>::insert(const Anchor &anchor, const String &text)
 	if (!doc.insert(op))
 		return 0;
 	undo_stack.push(op.stamp);
+	redo_stack = {};
 	return op.stamp;
 }
 
@@ -242,6 +243,7 @@ size_t RichText<Value, CharT>::insertObject(const Anchor &anchor, const std::str
 	if (!doc.insertInlineObject(op))
 		return 0;
 	undo_stack.push(op.stamp);
+	redo_stack = {};
 	return op.stamp;
 }
 
@@ -259,6 +261,7 @@ size_t RichText<Value, CharT>::insertParagraphHead(const Anchor &anchor)
 	if (!doc.insertParagraphHead(op))
 		return 0;
 	undo_stack.push(op.stamp);
+	redo_stack = {};
 	return op.stamp;
 }
 
@@ -275,6 +278,7 @@ size_t RichText<Value, CharT>::del(const ClosedRange &range)
 	if (!doc.del(op))
 		return 0;
 	undo_stack.push(op.stamp);
+	redo_stack = {};
 	return op.stamp;
 }
 

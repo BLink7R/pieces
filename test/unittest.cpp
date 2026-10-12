@@ -483,3 +483,71 @@ TEST(RichTextValueTest, SnapshotOrdersCrossReplicaDependencies)
 	EXPECT_EQ(target.toString(), "abc");
 	EXPECT_EQ(target.explicitStyle(8, 1), 99);
 }
+
+TEST(RichTextValueTest, NewContentEditClearsFormatRedoHistory)
+{
+	for (int edit = 0; edit < 4; ++edit)
+	{
+		SCOPED_TRACE(edit);
+		RichText<int> doc;
+		doc.insert(0, "abcd");
+		doc.format(1, 0, 4, 7);
+		doc.undo();
+		ASSERT_TRUE(doc.canRedo());
+		size_t stamp = 0;
+		switch (edit)
+		{
+		case 0: stamp = doc.insert(2, "X"); break;
+		case 1: stamp = doc.insertObject(2, "image"); break;
+		case 2: stamp = doc.insertParagraphHead(2); break;
+		case 3: stamp = doc.del(1, 2); break;
+		}
+		ASSERT_NE(stamp, 0u);
+		EXPECT_FALSE(doc.canRedo());
+		auto content = doc.toString();
+		doc.redo();
+		EXPECT_EQ(doc.toString(), content);
+		for (size_t pos = 0; pos < doc.size(); ++pos)
+			EXPECT_FALSE(doc.explicitStyle(1, pos));
+		doc.undo();
+		EXPECT_EQ(doc.toString(), "abcd");
+		ASSERT_TRUE(doc.canRedo());
+		doc.redo();
+		EXPECT_EQ(doc.toString(), content);
+		EXPECT_FALSE(doc.canRedo());
+	}
+}
+
+TEST(RichTextValueTest, RejectedInsertionPreservesFormatRedoHistory)
+{
+	RichText<int> doc;
+	doc.insert(0, "abcd");
+	doc.format(1, 0, 4, 7);
+	doc.undo();
+	ASSERT_TRUE(doc.canRedo());
+	EXPECT_EQ(doc.insert(2, ""), 0u);
+	EXPECT_TRUE(doc.canRedo());
+	doc.redo();
+	EXPECT_EQ(doc.explicitStyle(1, 2), 7);
+}
+
+TEST(PlainTextTest, NewEditClearsRedoHistory)
+{
+	for (bool deletion : {false, true})
+	{
+		PlainText<> doc;
+		doc.insert(0, "abcd");
+		doc.insert(2, "X");
+		doc.undo();
+		ASSERT_TRUE(doc.canRedo());
+		ASSERT_NE(deletion ? doc.del(1, 2) : doc.insert(2, "Y"), 0u);
+		EXPECT_FALSE(doc.canRedo());
+		auto content = doc.toString();
+		doc.redo();
+		EXPECT_EQ(doc.toString(), content);
+		doc.undo();
+		EXPECT_EQ(doc.toString(), "abcd");
+		doc.redo();
+		EXPECT_EQ(doc.toString(), content);
+	}
+}

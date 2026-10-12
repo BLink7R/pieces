@@ -51,6 +51,7 @@ size_t PlainText<CharT>::insert(const Anchor &anchor, const String &text)
 	if (!doc.insert(op))
 		return 0;
 	undo_stack.push(op.stamp);
+	redo_stack = {};
 	return op.stamp;
 }
 
@@ -67,6 +68,7 @@ size_t PlainText<CharT>::del(const ClosedRange &range)
 	if (!doc.del(op))
 		return 0;
 	undo_stack.push(op.stamp);
+	redo_stack = {};
 	return op.stamp;
 }
 
