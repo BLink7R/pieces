@@ -212,7 +212,7 @@ public:
 		for (const auto &replica : replicas)
 		{
 			if (!replica.id.is_nil() && !replica.operations.empty())
-				res.push_back({replica.id, static_cast<uint32_t>(replica.operations.size() - 1)});
+				res.push_back({replica.id, replica.maxStamp()});
 		}
 		return res;
 	}
@@ -222,19 +222,19 @@ public:
 		std::vector<std::unique_ptr<Operation>> res;
 		for (const auto &replica : replicas)
 		{
-			uint32_t start_stamp = 2; // start from 2, as 1 is initial EOF segment
+			uint32_t after_stamp = 1; // stamp 1 is the initial EOF segment
 			for (const auto &opID : frontline)
 			{
 				if (opID.replica == replica.id)
 				{
-					start_stamp = std::max(start_stamp, opID.stamp + 1);
+					after_stamp = std::max(after_stamp, opID.stamp);
 					break;
 				}
 			}
 
-			for (uint32_t i = start_stamp; i < replica.operations.size(); ++i)
+			for (auto it = replica.operationsAfter(after_stamp); it != replica.operations.cend(); ++it)
 			{
-				const auto *stored = replica.operations[i].get();
+				const auto *stored = it->get();
 				if (!stored)
 					continue;
 
@@ -247,7 +247,7 @@ public:
 					const auto *parent = content->anchor.seg;
 					Anchor anchor(parent->operationID(), content->anchor.offset);
 					const auto *text_seg = static_cast<const Segment<CharT> *>(content);
-					res.push_back(std::make_unique<Insertion<CharT>>(replica.id, i, anchor, String(text_seg->data.get())));
+					res.push_back(std::make_unique<Insertion<CharT>>(replica.id, stored->stamp, anchor, String(text_seg->data.get())));
 					break;
 				}
 				case OperationType::ParagraphHead:
@@ -256,7 +256,7 @@ public:
 					assert(obj->anchor.seg != nullptr);
 					const auto *parent = obj->anchor.seg;
 					Anchor anchor(parent->operationID(), obj->anchor.offset);
-					res.push_back(std::make_unique<ParagraphHeadInsert>(replica.id, i, anchor));
+					res.push_back(std::make_unique<ParagraphHeadInsert>(replica.id, stored->stamp, anchor));
 					break;
 				}
 				case OperationType::InlineObject:
@@ -265,7 +265,7 @@ public:
 					assert(obj->anchor.seg != nullptr);
 					const auto *parent = obj->anchor.seg;
 					Anchor anchor(parent->operationID(), obj->anchor.offset);
-					res.push_back(std::make_unique<InlineObjectInsert>(replica.id, i, anchor, obj->id));
+					res.push_back(std::make_unique<InlineObjectInsert>(replica.id, stored->stamp, anchor, obj->id));
 					break;
 				}
 				case OperationType::Delete:
@@ -273,7 +273,7 @@ public:
 					const auto *del = static_cast<const StoredDeletion *>(stored);
 					StoredAnchor left_anchor = del->left->anchor;
 					StoredAnchor right_anchor = del->right->anchor;
-					res.push_back(std::make_unique<Deletion>(replica.id, i, left_anchor.toAnchor(), right_anchor.toAnchor()));
+					res.push_back(std::make_unique<Deletion>(replica.id, stored->stamp, left_anchor.toAnchor(), right_anchor.toAnchor()));
 					break;
 				}
 				case OperationType::RangeFormat:
@@ -286,13 +286,13 @@ public:
 				case OperationType::Undo:
 				{
 					const auto *undo = static_cast<const StoredUndo *>(stored);
-					res.push_back(std::make_unique<UndoOperation>(replica.id, i, undo->target->operationID()));
+					res.push_back(std::make_unique<UndoOperation>(replica.id, stored->stamp, undo->target->operationID()));
 					break;
 				}
 				case OperationType::Redo:
 				{
 					const auto *redo = static_cast<const StoredRedo *>(stored);
-					res.push_back(std::make_unique<RedoOperation>(replica.id, i, redo->target->operationID()));
+					res.push_back(std::make_unique<RedoOperation>(replica.id, stored->stamp, redo->target->operationID()));
 					break;
 				}
 				default:
@@ -389,9 +389,8 @@ public:
 		auto replica_it = replicas.find(op.target.replica);
 		if (replica_it == replicas.end())
 			return false;
-		if (replica_it->operations.size() <= op.target.stamp)
-			return false;
-		StoredOperation *target = replica_it->operations[op.target.stamp].get();
+		StoredOperation *target = replica_it->findOperation(op.target.stamp);
+		if (!target) return false;
 		if (target->type() == OperationType::Undo)
 		{
 			target = static_cast<StoredUndo *>(target)->target;
@@ -413,9 +412,8 @@ public:
 		auto replica_it = replicas.find(op.target.replica);
 		if (replica_it == replicas.end())
 			return false;
-		if (replica_it->operations.size() <= op.target.stamp)
-			return false;
-		StoredOperation *target = replica_it->operations[op.target.stamp].get();
+		StoredOperation *target = replica_it->findOperation(op.target.stamp);
+		if (!target) return false;
 		if (target->type() == OperationType::Undo)
 		{
 			target = static_cast<StoredUndo *>(target)->target;
@@ -808,16 +806,13 @@ protected:
 			return StoredAnchor();
 
 		auto replica = replica_it;
-		if (anchor.stamp >= replica->operations.size())
-			return StoredAnchor();
-
-		auto &seg_ptr = replica->operations[anchor.stamp];
+		auto *seg_ptr = replica->findOperation(anchor.stamp);
 		if (!seg_ptr || (seg_ptr->type() != OperationType::Insert &&
 						 seg_ptr->type() != OperationType::ParagraphHead &&
 						 seg_ptr->type() != OperationType::InlineObject))
 			return StoredAnchor();
 
-		StoredContent *seg = static_cast<StoredContent *>(seg_ptr.get());
+		StoredContent *seg = static_cast<StoredContent *>(seg_ptr);
 		if (anchor.offset == 0 || seg->size < std::abs(anchor.offset))
 			return StoredAnchor();
 
@@ -835,17 +830,14 @@ protected:
 		requires std::is_base_of_v<StoredOperation, T>
 	T *storeOp(const Replica *replica, uint32_t stamp, Args &&...args)
 	{
-		if (stamp < replica->maxStamp())
-			return nullptr; // duplicate operation
-		lamport_stamp = std::max(lamport_stamp, stamp) + 1;
-
-		replica->operations.resize(stamp + 1);
-		assert(replica->operations[stamp] == nullptr);
-		replica->operations[stamp] = std::make_unique<T>(std::forward<Args>(args)...);
-
-		T *op = static_cast<T *>(replica->operations[stamp].get());
+		if (stamp <= replica->maxStamp())
+			return nullptr; // duplicate or out-of-order operation
+		auto owned = std::make_unique<T>(std::forward<Args>(args)...);
+		T *op = owned.get();
 		op->replica = replica;
 		op->stamp = stamp;
+		replica->operations.push_back(std::move(owned));
+		lamport_stamp = std::max(lamport_stamp, stamp) + 1;
 		return op;
 	}
 };

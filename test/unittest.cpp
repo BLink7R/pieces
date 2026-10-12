@@ -680,3 +680,45 @@ TEST(FormatsTest, LayoutChecksAlignmentAndOverflow)
 	}
 	EXPECT_THROW(pieces_detail::FormatArray::layout(std::numeric_limits<size_t>::max()), std::bad_array_new_length);
 }
+
+TEST(ReplicaStorageTest, SparseStampsUseDenseStorage)
+{
+	Replica replica;
+	for (uint32_t stamp : {2u, 1000000u, 1000000000u})
+	{
+		auto op = std::make_unique<StoredDeletion>();
+		op->stamp = stamp;
+		replica.operations.push_back(std::move(op));
+	}
+	EXPECT_EQ(replica.operations.size(), 3u);
+	EXPECT_EQ(replica.maxStamp(), 1000000000u);
+	EXPECT_EQ(replica.findOperation(3), nullptr);
+	EXPECT_EQ(replica.findOperation(1000000)->stamp, 1000000u);
+	EXPECT_EQ((*replica.operationsAfter(2))->stamp, 1000000u);
+	EXPECT_EQ(replica.operationsAfter(UINT32_MAX), replica.operations.cend());
+}
+
+TEST(ReplicaStorageTest, SparseStampsSupportAnchorsDiffAndUndo)
+{
+	RichText<int> doc;
+	doc.insert(0, "abcd");
+	auto replica = generateReplicaID();
+	Insertion<char> inserted(replica, 1000000000, doc.toAnchor(2), "X");
+	ASSERT_TRUE(doc.apply(inserted));
+	EXPECT_FALSE(doc.apply(inserted));
+	EXPECT_EQ(doc.toString(), "abXcd");
+	EXPECT_FALSE(doc.apply(UndoOperation(replica, 1000000001, {replica, 500000000})));
+	ASSERT_TRUE(doc.apply(UndoOperation(replica, 1000000001, {replica, 1000000000})));
+	EXPECT_EQ(doc.toString(), "abcd");
+	ASSERT_TRUE(doc.apply(RedoOperation(replica, 1000000002, {replica, 1000000000})));
+	EXPECT_EQ(doc.toString(), "abXcd");
+	auto delta = doc.diff({{replica, 1000000000}});
+	size_t remote = 0;
+	for (const auto &op : delta) if (op->replica == replica) ++remote;
+	EXPECT_EQ(remote, 2u);
+	RichText<int> copy(doc.origin());
+	copy.apply(doc.diff());
+	EXPECT_EQ(copy.toString(), doc.toString());
+	EXPECT_TRUE(doc.diff(copy.frontline()).empty());
+	EXPECT_TRUE(copy.diff(doc.frontline()).empty());
+}

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cassert>
+#include <algorithm>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -18,15 +19,13 @@ struct StoredDeletion;
 struct Replica
 {
 	ReplicaID id{};
-	// TODO: change to map to save space
-	mutable std::vector<std::unique_ptr<StoredOperation>> operations; // created segments
+	// Dense, stamp-ordered ownership; Lamport gaps do not allocate empty slots.
+	mutable std::vector<std::unique_ptr<StoredOperation>> operations;
 
-	uint32_t maxStamp() const
-	{
-		if (operations.empty())
-			return 0;
-		return static_cast<uint32_t>(operations.size());
-	}
+	uint32_t maxStamp() const;
+	StoredOperation *findOperation(uint32_t stamp) const;
+	auto operationsAfter(uint32_t stamp) const
+		-> std::vector<std::unique_ptr<StoredOperation>>::const_iterator;
 
 	bool operator<(const Replica &other) const
 	{
@@ -96,6 +95,25 @@ struct StoredOperation
 		return OperationID{replica->id, stamp};
 	}
 };
+
+inline uint32_t Replica::maxStamp() const
+{
+	return operations.empty() ? 0 : operations.back()->stamp;
+}
+
+inline StoredOperation *Replica::findOperation(uint32_t stamp) const
+{
+	auto it = std::lower_bound(operations.begin(), operations.end(), stamp,
+		[](const auto &op, uint32_t value) { return op->stamp < value; });
+	return it != operations.end() && (*it)->stamp == stamp ? it->get() : nullptr;
+}
+
+inline auto Replica::operationsAfter(uint32_t stamp) const
+	-> std::vector<std::unique_ptr<StoredOperation>>::const_iterator
+{
+	return std::upper_bound(operations.cbegin(), operations.cend(), stamp,
+		[](uint32_t value, const auto &op) { return value < op->stamp; });
+}
 
 struct UndoRedoableOp : public StoredOperation
 {
