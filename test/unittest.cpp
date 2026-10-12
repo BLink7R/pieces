@@ -551,3 +551,76 @@ TEST(PlainTextTest, NewEditClearsRedoHistory)
 		EXPECT_EQ(doc.toString(), content);
 	}
 }
+
+namespace {
+struct LifetimeValue
+{
+	inline static int live = 0;
+	int key;
+	explicit LifetimeValue(int key) : key(key) { ++live; }
+	LifetimeValue(LifetimeValue &&other) noexcept : key(other.key) { ++live; }
+	LifetimeValue(const LifetimeValue &) = delete;
+	~LifetimeValue() { --live; }
+	bool operator<(const LifetimeValue &other) const { return key < other.key; }
+	size_t size() const { return 1; }
+};
+}
+
+TEST(TreeLifetimeTest, OrderedSetOwnsCellsAcrossSplitsAndMoves)
+{
+	using Tree = OrderedSet<LifetimeValue, 4>;
+	static_assert(!std::is_copy_constructible_v<Tree>);
+	static_assert(!std::is_copy_assignable_v<Tree>);
+	ASSERT_EQ(LifetimeValue::live, 0);
+	{
+		Tree source;
+		for (int i = 499; i >= 0; --i) source.insert(LifetimeValue(i));
+		ASSERT_EQ(LifetimeValue::live, 500);
+		auto pinned = source.begin();
+		Tree moved(std::move(source));
+		EXPECT_EQ(source.size(), 0u);
+		EXPECT_EQ(pinned, moved.begin());
+		source.insert(LifetimeValue(999));
+		Tree destination;
+		destination.insert(LifetimeValue(1000));
+		destination = std::move(moved);
+		EXPECT_EQ(LifetimeValue::live, 501);
+		EXPECT_EQ(moved.size(), 0u);
+		moved.insert(LifetimeValue(1001));
+		int key = 0;
+		for (auto it = destination.begin(); it != destination.end(); ++it)
+			EXPECT_EQ(it->key, key++);
+		EXPECT_EQ(key, 500);
+		destination = std::move(destination);
+		EXPECT_EQ(destination.size(), 500u);
+	}
+	EXPECT_EQ(LifetimeValue::live, 0);
+}
+
+TEST(TreeLifetimeTest, SequenceOwnsCellsAcrossSplitsAndMoves)
+{
+	using Tree = Sequence<size_t, LifetimeValue, 4>;
+	static_assert(!std::is_copy_constructible_v<Tree>);
+	ASSERT_EQ(LifetimeValue::live, 0);
+	{
+		Tree source;
+		for (int i = 0; i < 500; ++i) source.insertBefore(source.end(), LifetimeValue(i));
+		Tree moved(std::move(source));
+		source.insertBefore(source.end(), LifetimeValue(999));
+		Tree destination;
+		destination.insertBefore(destination.end(), LifetimeValue(1000));
+		destination = std::move(moved);
+		EXPECT_EQ(LifetimeValue::live, 501);
+		EXPECT_EQ(destination.end().position(), 500u);
+		EXPECT_EQ(destination.find(250)->key, 250);
+	}
+	EXPECT_EQ(LifetimeValue::live, 0);
+}
+
+TEST(TreeLifetimeTest, EmptyTreesCanBeDestroyedAndMoved)
+{
+	OrderedSet<int, 4> source;
+	OrderedSet<int, 4> destination(std::move(source));
+	destination = std::move(source);
+	EXPECT_EQ(destination.size(), 0u);
+}

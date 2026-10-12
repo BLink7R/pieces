@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <memory>
 #include <cstdint>
 #include <type_traits>
 #include <utility>
@@ -94,11 +95,34 @@ protected:
 public:
 	BPlusTree()
 	{
-		root = first = last = new LeafNodeT();
-		auto sentinel = new SentinelNode<LeafNodeT>(last, 0);
-		last->next = sentinel;
+		auto leaf = std::make_unique<LeafNodeT>();
+		auto sentinel = std::make_unique<SentinelNode<LeafNodeT>>(leaf.get(), 0);
+		leaf->next = sentinel.release();
+		root = first = last = leaf.release();
 	}
-	~BPlusTree() {}
+	BPlusTree(const BPlusTree &) = delete;
+	BPlusTree &operator=(const BPlusTree &) = delete;
+
+	// Leave the source as a usable empty tree. Allocation may throw before transfer.
+	BPlusTree(BPlusTree &&other) : BPlusTree()
+	{
+		swapStorage(other);
+	}
+	BPlusTree &operator=(BPlusTree &&other)
+	{
+		if (this != &other)
+		{
+			BPlusTree incoming(std::move(other));
+			swapStorage(incoming);
+		}
+		return *this;
+	}
+	~BPlusTree()
+	{
+		auto *sentinel = last->next.asSpecial();
+		destroyNode(root);
+		delete sentinel;
+	}
 
 	size_t size() const { return sz; }
 
@@ -131,6 +155,33 @@ protected:
 	}
 
 private:
+	void swapStorage(BPlusTree &other) noexcept
+	{
+		std::swap(root, other.root);
+		std::swap(first, other.first);
+		std::swap(last, other.last);
+		std::swap(sz, other.sz);
+	}
+
+	static void destroyNode(NodeT *node) noexcept
+	{
+		if (node->is_leaf)
+		{
+			auto *leaf = static_cast<LeafNodeT *>(node);
+			// Splitting leaves stale pointers beyond count; those are not owned.
+			for (uint8_t i = 0; i < leaf->count; ++i)
+				delete leaf->get(i);
+			delete leaf;
+		}
+		else
+		{
+			auto *internal = static_cast<InternalNodeT *>(node);
+			for (uint8_t i = 0; i < internal->count; ++i)
+				destroyNode(internal->subs[i]);
+			delete internal;
+		}
+	}
+
 	void insertInternal(InternalNodeT *node, uint8_t index, const K &key, NodeT *child)
 	{
 		if (node->count < ORDER)
@@ -403,8 +454,12 @@ protected:
 	using LeafNodeT = typename Base::LeafNodeT;
 
 public:
-	Sequence() {}
-	~Sequence() {}
+	Sequence() = default;
+	Sequence(const Sequence &) = delete;
+	Sequence &operator=(const Sequence &) = delete;
+	Sequence(Sequence &&) = default;
+	Sequence &operator=(Sequence &&) = default;
+	~Sequence() = default;
 
 	class Iterator : public PinnedIter<V, LeafNodeT>
 	{
@@ -596,8 +651,12 @@ protected:
 	using LeafNodeT = typename Base::LeafNodeT;
 
 public:
-	OrderedSet() {}
-	~OrderedSet() {}
+	OrderedSet() = default;
+	OrderedSet(const OrderedSet &) = delete;
+	OrderedSet &operator=(const OrderedSet &) = delete;
+	OrderedSet(OrderedSet &&) = default;
+	OrderedSet &operator=(OrderedSet &&) = default;
+	~OrderedSet() = default;
 
 	using Iterator = PinnedIter<V, LeafNodeT>;
 

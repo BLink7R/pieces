@@ -87,7 +87,7 @@ inline void releaseFormatArray(FormatArray *&fa)
 		return;
 	if (--fa->ref_count == 0)
 	{
-		char *raw = reinterpret_cast<char *>(fa);
+		unsigned char *raw = reinterpret_cast<unsigned char *>(fa);
 		fa->~FormatArray();
 		delete[] raw;
 	}
