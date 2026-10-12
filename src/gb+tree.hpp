@@ -81,6 +81,7 @@ template <typename K, typename Leaf, uint8_t N, typename Summarizer>
 class BPlusTree
 {
 protected:
+	static_assert(N >= 2 && N <= 128);
 	static constexpr uint8_t ORDER = 2 * N - 1;
 	using NodeT = Node<K, ORDER>;
 	using InternalNodeT = InternalNode<K, ORDER>;
@@ -130,15 +131,37 @@ protected:
 	template <typename... Args>
 	Iter insertLeaf(LeafNodeT *leaf, uint8_t index, Args &&...args)
 	{
-		++sz;
+		// Structural commit must not throw once preallocation succeeds.
+		static_assert(std::is_nothrow_copy_constructible_v<K>);
+		static_assert(std::is_nothrow_copy_assignable_v<K>);
+		static_assert(noexcept(Summarizer()(std::declval<const K *>(), size_t{})));
+		static_assert(noexcept(std::declval<const K &>() != std::declval<const K &>()));
 		if (leaf->count < ORDER)
 		{
 			insertNode(leaf, index, std::forward<Args>(args)...);
+			++sz;
 			return Iter(leaf, index);
 		}
 		else
 		{
-			LeafNodeT *new_leaf = splitNode(leaf, index, std::forward<Args>(args)...);
+			// Allocate the entire split path before touching counts, keys or links.
+			auto leaf_storage = std::make_unique<LeafNodeT>();
+			std::array<std::unique_ptr<InternalNodeT>, sizeof(size_t) * 8 + 1> nodes{};
+			size_t allocated = 0;
+			NodeT *current = leaf;
+			while (current->parent && current->parent->count == ORDER)
+			{
+				nodes[allocated++] = std::make_unique<InternalNodeT>();
+				current = current->parent;
+			}
+			if (!current->parent)
+				nodes[allocated++] = std::make_unique<InternalNodeT>(); // new root
+			size_t next = 0;
+			LeafNodeT *new_leaf = splitNode(leaf, leaf_storage.get(), nodes, next,
+				index, std::forward<Args>(args)...);
+			leaf_storage.release();
+			for (auto &node : nodes) node.release();
+			++sz;
 			if (leaf->next.isSpecial())
 			{
 				last = new_leaf;
@@ -182,12 +205,13 @@ private:
 		}
 	}
 
-	void insertInternal(InternalNodeT *node, uint8_t index, const K &key, NodeT *child)
+	void insertInternal(InternalNodeT *node, uint8_t index, const K &key, NodeT *child,
+		std::array<std::unique_ptr<InternalNodeT>, sizeof(size_t) * 8 + 1> &nodes, size_t &next)
 	{
 		if (node->count < ORDER)
 			insertNode(node, index, key, child);
 		else
-			splitNode(node, index, key, child);
+			splitNode(node, nodes[next++].get(), nodes, next, index, key, child);
 	}
 
 	template <typename NodeType, typename... Args>
@@ -211,11 +235,12 @@ private:
 	}
 
 	template <typename NodeType, typename... Args>
-	NodeType *splitNode(NodeType *node, uint8_t index, Args &&...args)
+	NodeType *splitNode(NodeType *node, NodeType *new_node,
+		std::array<std::unique_ptr<InternalNodeT>, sizeof(size_t) * 8 + 1> &nodes, size_t &next,
+		uint8_t index, Args &&...args)
 	{
 		assert(node->count == ORDER);
 
-		NodeType *new_node = new NodeType();
 		if (index < N)
 		{
 			for (int i = ORDER; i >= N; --i)
@@ -237,11 +262,11 @@ private:
 		if (node->parent)
 		{
 			node->parent->keys[node->index] = Summarizer()(node->keys.data(), node->count);
-			insertInternal(node->parent, node->index + 1, Summarizer()(new_node->keys.data(), new_node->count), new_node);
+			insertInternal(node->parent, node->index + 1, Summarizer()(new_node->keys.data(), new_node->count), new_node, nodes, next);
 		}
 		else
 		{
-			InternalNodeT *new_root = new InternalNodeT();
+			InternalNodeT *new_root = nodes[next++].get();
 			new_root->set(0, Summarizer()(node->keys.data(), node->count), node);
 			new_root->set(1, Summarizer()(new_node->keys.data(), new_node->count), new_node);
 			new_root->count = 2;
@@ -435,7 +460,10 @@ struct KeyOnlyLeafNode : public Node<K *, N>
 template <typename T>
 struct AddSummarizer
 {
-	T operator()(const T *keys, size_t count) const
+	T operator()(const T *keys, size_t count) const noexcept(
+		std::is_nothrow_default_constructible_v<T> &&
+		std::is_nothrow_move_constructible_v<T> &&
+		noexcept(std::declval<T &>() += std::declval<const T &>()))
 	{
 		T sum{};
 		for (int i = 0; i < count; ++i)
@@ -569,9 +597,10 @@ public:
 	{
 		auto key = value.size();
 		auto offset = it.position();
-		auto cell = new LeafNodeT::Cell(std::move(value));
+		auto cell = std::make_unique<typename LeafNodeT::Cell>(std::move(value));
 		auto base_it = it.toBaseIter();
-		base_it = this->insertLeaf(base_it.node, base_it.index, key, cell);
+		base_it = this->insertLeaf(base_it.node, base_it.index, key, cell.get());
+		cell.release();
 		return Iterator(base_it.node, base_it.index, offset);
 	}
 
@@ -635,7 +664,7 @@ public:
 template <typename T>
 struct MaxSummarizer
 {
-	T operator()(const T *keys, size_t count) const
+	T operator()(const T *keys, size_t count) const noexcept(std::is_nothrow_copy_constructible_v<T>)
 	{
 		return keys[count - 1];
 	}
@@ -698,9 +727,10 @@ public:
 	Iterator insert(V value, const Compare &cmp = Compare())
 	{
 		auto it = find(value, cmp);
-		auto *cell = new LeafNodeT::Cell(std::move(value));
+		auto cell = std::make_unique<typename LeafNodeT::Cell>(std::move(value));
 		auto base_it = it.toBaseIter();
-		base_it = this->insertLeaf(base_it.node, base_it.index, cell);
+		base_it = this->insertLeaf(base_it.node, base_it.index, cell.get());
+		cell.release();
 		return Iterator(base_it.node, base_it.index);
 	}
 };

@@ -101,7 +101,7 @@ struct PieceInfo
 	{
 		return {.total = total + other.total, .visible = visible + other.visible};
 	}
-	PieceInfo &operator+=(const PieceInfo &other)
+	PieceInfo &operator+=(const PieceInfo &other) noexcept
 	{
 		visible += other.visible;
 		total += other.total;
@@ -113,7 +113,7 @@ struct PieceInfo
 		total -= other.total;
 		return *this;
 	}
-	bool operator!=(const PieceInfo &other) const
+	bool operator!=(const PieceInfo &other) const noexcept
 	{
 		return visible != other.visible || total != other.total;
 	}
