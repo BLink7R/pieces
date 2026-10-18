@@ -2,7 +2,6 @@ cmake_minimum_required(VERSION 3.20)
 project(pieces_core LANGUAGES CXX)
 
 option(PIECES_BUILD_TESTS "Build the native C++ tests" OFF)
-option(PIECES_BUILD_WASM "Build the Emscripten module" OFF)
 option(PIECES_RUST_MSVCRT "Use the MSVC runtime selected by Rust" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -36,8 +35,4 @@ install(FILES include/pieces.h DESTINATION include)
 if(PIECES_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
-endif()
-
-if(PIECES_BUILD_WASM)
-    add_subdirectory(wasm)
 endif()

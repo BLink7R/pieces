@@ -15,7 +15,11 @@ crates/
       include/pieces.h    Stable C ABI
       src/                C++ CRDT implementation
       tests/              Native C++ tests
-      wasm/               Existing WebAssembly adapter
+  pieces-wasm/
+    src/main.rs           Rust browser exports
+
+examples/
+  pieces-codemirror/      CodeMirror demo using Rust WASM
 ```
 
 The workspace is ready for additional Rust crates without moving the native
@@ -37,3 +41,17 @@ native build, which uses the manifest at
 
 Native C++ tests remain available through the nested CMake project by enabling
 `PIECES_BUILD_TESTS`.
+
+## CodeMirror demo
+
+The demo links the native C++ core into a Rust `wasm32-unknown-emscripten`
+binary. Install that Rust target, initialize EMSDK, and provide the stduuid
+include directory before building:
+
+```powershell
+rustup target add wasm32-unknown-emscripten
+$env:EMSDK = "C:\path\to\emsdk"
+$env:PIECES_STDUUID_INCLUDE_DIR = "C:\path\to\wasm\include"
+cd examples/pieces-codemirror
+npm run build
+```

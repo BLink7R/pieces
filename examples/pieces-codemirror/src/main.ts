@@ -1,17 +1,8 @@
-import { EditorState, Annotation, Transaction, Prec } from "@codemirror/state";
+import { Annotation, Prec } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { basicSetup } from "codemirror";
 import { defaultKeymap } from "@codemirror/commands";
-import type { PiecesModule, PlainText, OperationID, Anchor, Deletion, Insertion, AnyOperation } from "../public/pieces-wasm.d.ts";
-
-// @ts-ignore
-import createPiecesModule from "../public/pieces-wasm.mjs";
-
-declare global {
-  interface Window {
-    pieces: PiecesModule;
-  }
-}
+import { loadPieces, PlainText } from "./pieces";
 
 const remoteAnnotation = Annotation.define<boolean>();
 
@@ -19,258 +10,166 @@ interface Port {
   id: number;
   crdt: PlainText;
   view: EditorView;
-  flush: () => void;
+  flush(syncAfter?: boolean): void;
 }
 
 const ports: Port[] = [];
 
-// Helper to load the module once
-async function loadPiecesModule(): Promise<PiecesModule> {
-  const Module = await createPiecesModule({
-    locateFile: (path: string) => {
-      if (path.endsWith(".wasm")) {
-        return "/pieces-wasm.wasm";
-      }
-      return path;
-    }
-  }) as PiecesModule;
-  return Module;
+function replaceEditorText(port: Port, cursor: number): void {
+  const text = port.crdt.toString();
+  if (text === port.view.state.doc.toString()) return;
+  port.view.dispatch({
+    changes: { from: 0, to: port.view.state.doc.length, insert: text },
+    selection: { anchor: Math.min(cursor, text.length) },
+    annotations: [remoteAnnotation.of(true)],
+  });
 }
 
-// Function to create a new editor instance with its own CRDT document
-function createEditor(parentElement: HTMLElement, Module: PiecesModule) {
-  const crdt: PlainText = new Module.PlainText();
+function synchronize(source: Port): void {
+  for (const target of ports) {
+    if (target === source) continue;
+    target.flush(false);
 
-  // Initial text with a dynamic ID to distinguish them
-  const editorId = ports.length + 1;
-  if (editorId === 1) {
-    crdt.insert(0, `Hello CRDT! Editor ${editorId}`);
+    const targetCursor = target.crdt.syncFrom(
+      source.crdt,
+      target.view.state.selection.main.head,
+    );
+    replaceEditorText(target, targetCursor);
+
+    const sourceCursor = source.crdt.syncFrom(
+      target.crdt,
+      source.view.state.selection.main.head,
+    );
+    replaceEditorText(source, sourceCursor);
   }
+}
+
+function createEditor(parent: HTMLElement, module: Awaited<ReturnType<typeof loadPieces>>): Port {
+  const crdt = new PlainText(module);
+  const editorId = ports.length + 1;
+  if (editorId === 1) crdt.insert(0, `Hello CRDT! Editor ${editorId}`);
 
   let pendingInsert: { from: number; text: string } | null = null;
   let debounceTimer: number | null = null;
+  let port: Port;
 
-  const flush = () => {
-    if (debounceTimer) {
+  const flush = (syncAfter = true): void => {
+    if (debounceTimer !== null) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
     }
-    if (pendingInsert) {
-      console.log(`[Editor ${editorId}] Flushing: "${pendingInsert.text}"`);
-      crdt.insert(pendingInsert.from, pendingInsert.text);
-      pendingInsert = null;
-      sync();
-    }
-  };
-
-  const sync = () => {
-    // console.log(`[Editor ${editorId}] Syncing...`);
-    let pulled = false;
-
-    for (const port of ports) {
-      if (port.id === editorId) continue;
-
-      // Ensure that remote port flushed its own buffer, if any?
-      // Actually, we just want to ensure we don't apply ops if remote is typing.
-      // But typically we force remote to flush before applying OUR ops.
-      port.flush();
-
-      const otherFrontline = port.crdt.frontline();
-      const ops = crdt.diff(otherFrontline);
-      console.log(`[Editor ${editorId}] -> Diffed ${ops.length} ops for Editor ${port.id}`);
-      console.log(ops);
-
-      // push
-      if (ops.length > 0) {
-        const anchor = port.crdt.toAnchor(port.view.state.selection.main.head);
-        port.crdt.apply(ops);
-        port.view.dispatch({
-          changes: { from: 0, to: port.view.state.doc.length, insert: port.crdt.toString() },
-          selection: { anchor: port.crdt.toOffset(anchor) },
-          annotations: [remoteAnnotation.of(true)]
-        });
-        // console.log(`[Editor ${editorId}]  -> Sent ${ops.length} ops to Editor ${port.id}`);
-      }
-
-      // Pull
-      const myFrontline = crdt.frontline();
-      const pullOps = port.crdt.diff(myFrontline);
-      if (pullOps.length > 0) {
-        console.log(`[Editor ${port.id}] -> Diffed ${pullOps.length} ops for Editor ${editorId}`);
-        console.log(pullOps);
-        crdt.apply(pullOps);
-        pulled = true;
-      }
-    }
-
-    if (pulled) {
-      const anchor = crdt.toAnchor(view.state.selection.main.head);
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: crdt.toString() },
-        selection: { anchor: crdt.toOffset(anchor) },
-        annotations: [remoteAnnotation.of(true)]
-      });
-    }
+    if (pendingInsert === null) return;
+    crdt.insert(pendingInsert.from, pendingInsert.text);
+    pendingInsert = null;
+    if (syncAfter) synchronize(port);
   };
 
   const updateListener = EditorView.updateListener.of((update) => {
-    // 1. Prevent loop
-    if (update.transactions.some(tr => tr.annotation(remoteAnnotation))) {
-      return;
-    }
+    if (update.transactions.some((transaction) => transaction.annotation(remoteAnnotation))) return;
+    if (!update.docChanged) return;
 
-    // 2. No document changes
-    if (!update.docChanged) {
-      return;
-    }
+    let needsSync = false;
+    update.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+      if (toA > fromA) {
+        flush(false);
+        crdt.delete(fromA, toA);
+        needsSync = true;
+      }
 
-    update.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
-      const len = toA - fromA;
       const text = inserted.toString();
-
-      // has deletion
-      if (len > 0) {
-        flush();
-        crdt.del(fromA, toA);
+      if (text.length === 0) return;
+      if (pendingInsert && fromA === pendingInsert.from + pendingInsert.text.length) {
+        pendingInsert.text += text;
+      } else {
+        flush(false);
+        pendingInsert = { from: fromA, text };
       }
-
-      if (text.length > 0) {
-        // Check for contiguity
-        if (pendingInsert && fromA === (pendingInsert.from + pendingInsert.text.length)) {
-          // Keep buffering.
-          pendingInsert.text += text;
-          if (debounceTimer) clearTimeout(debounceTimer);
-          debounceTimer = setTimeout(flush, 500) as unknown as number; // 500ms
-          return;
-        } else {
-          // Flush old, start new.
-          flush();
-          pendingInsert = { from: fromA, text: text };
-          if (debounceTimer) clearTimeout(debounceTimer);
-          debounceTimer = setTimeout(() => {
-            console.log(`[Editor ${editorId}] timeout`);
-            flush();
-          }, 500) as unknown as number;
-          return;
-        }
-      }
-
-      sync();
+      if (debounceTimer !== null) clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => flush(), 250);
     });
 
+    if (needsSync) synchronize(port);
   });
 
-  // Custom Keymap to intercept Undo/Redo
+  const refresh = (): void => {
+    replaceEditorText(port, port.view.state.selection.main.head);
+    synchronize(port);
+  };
+
   const customKeymap = keymap.of([
     {
       key: "Mod-z",
       run: () => {
-        flush(); // Flush buffer before undo
-        console.log(`[Editor ${editorId}] Intercepted Undo`);
-        const anchor = crdt.toAnchor(view.state.selection.main.head);
+        flush(false);
         crdt.undo();
-
-        // Sync new state to CM view
-        view.dispatch({
-          changes: { from: 0, to: view.state.doc.length, insert: crdt.toString() },
-          selection: { anchor: crdt.toOffset(anchor) },
-          annotations: [remoteAnnotation.of(true)]
-        });
-        sync();
+        refresh();
         return true;
-      }
+      },
     },
     {
       key: "Mod-y",
       run: () => {
-        flush();
-        console.log(`[Editor ${editorId}] Intercepted Redo`);
-        const anchor = crdt.toAnchor(view.state.selection.main.head);
+        flush(false);
         crdt.redo();
-        view.dispatch({
-          changes: { from: 0, to: view.state.doc.length, insert: crdt.toString() },
-          selection: { anchor: crdt.toOffset(anchor) },
-          annotations: [remoteAnnotation.of(true)]
-        });
-        sync();
+        refresh();
         return true;
-      }
+      },
     },
     {
       key: "Mod-Shift-z",
       run: () => {
-        flush();
-        console.log(`[Editor ${editorId}] Intercepted Redo (Mac)`);
-        const anchor = crdt.toAnchor(view.state.selection.main.head);
+        flush(false);
         crdt.redo();
-        view.dispatch({
-          changes: { from: 0, to: view.state.doc.length, insert: crdt.toString() },
-          selection: { anchor: crdt.toOffset(anchor) },
-          annotations: [remoteAnnotation.of(true)]
-        });
-        sync();
+        refresh();
         return true;
-      }
+      },
     },
-    ...defaultKeymap
+    ...defaultKeymap,
   ]);
 
-  // prevent browser native undo/redo
   const preventBrowserUndo = EditorView.domEventHandlers({
-    beforeinput(e, view) {
-      if (e.inputType === "historyUndo" || e.inputType === "historyRedo") {
-        console.log(`[Editor ${editorId}] beforeinput: ${e.inputType}`);
-        e.preventDefault();
+    beforeinput(event) {
+      if (event.inputType === "historyUndo" || event.inputType === "historyRedo") {
+        event.preventDefault();
         return true;
       }
       return false;
-    }
+    },
   });
 
   const view = new EditorView({
     doc: crdt.toString(),
-    extensions: [
-      preventBrowserUndo,
-      Prec.highest(customKeymap),
-      basicSetup,
-      updateListener
-    ],
-    parent: parentElement
+    extensions: [preventBrowserUndo, Prec.highest(customKeymap), basicSetup, updateListener],
+    parent,
   });
 
-  const port: Port = { id: editorId, crdt, view, flush };
+  port = { id: editorId, crdt, view, flush };
   ports.push(port);
-
-  if (editorId !== 1) {
-    sync();
-  }
-
+  if (editorId !== 1) synchronize(port);
   return port;
 }
 
-async function init() {
+async function init(): Promise<void> {
   const status = document.getElementById("status")!;
-  const editorsContainer = document.getElementById("editors-container")!;
-  const addEditorBtn = document.getElementById("add-editor-btn")!;
+  const editors = document.getElementById("editors-container")!;
+  const addEditor = document.getElementById("add-editor-btn")!;
 
-  // 1. Load and mount module globally
-  const Module = await loadPiecesModule();
-  window.pieces = Module;
-  status.innerText = "WASM Loaded";
+  try {
+    const module = await loadPieces();
+    status.innerText = "Rust WASM loaded";
+    const firstEditor = document.getElementById("editor-1");
+    if (firstEditor) createEditor(firstEditor, module);
 
-  // 2. Setup the initial editor
-  const firstEditorEl = document.getElementById("editor-1");
-  if (firstEditorEl) {
-    createEditor(firstEditorEl, Module);
+    addEditor.addEventListener("click", () => {
+      const element = document.createElement("div");
+      element.className = "editor-wrapper";
+      editors.appendChild(element);
+      createEditor(element, module);
+    });
+  } catch (error) {
+    status.innerText = "Failed to load Rust WASM";
+    throw error;
   }
-
-  // 3. Enable "Add Editor" button
-  addEditorBtn.addEventListener("click", () => {
-    const newEditorEl = document.createElement("div");
-    newEditorEl.className = "editor-wrapper";
-    editorsContainer.appendChild(newEditorEl);
-    createEditor(newEditorEl, Module);
-  });
 }
 
-init();
+void init();

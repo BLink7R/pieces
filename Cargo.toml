@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/pieces-core-sys"]
+members = [
+    "crates/pieces-core-sys",
+    "crates/pieces-wasm",
+]
 
 [workspace.package]
 version = "0.1.0"

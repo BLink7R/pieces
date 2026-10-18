@@ -42,6 +42,16 @@ pieces_status pieces_document_delete(
     size_t begin,
     size_t end);
 
+pieces_status pieces_document_undo(pieces_document *document);
+pieces_status pieces_document_redo(pieces_document *document);
+
+pieces_status pieces_document_sync_from(
+    pieces_document *document,
+    pieces_document *source,
+    size_t cursor,
+    size_t *out_cursor,
+    size_t *out_applied_operations);
+
 #ifdef __cplusplus
 }
 #endif

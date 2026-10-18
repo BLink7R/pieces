@@ -31,7 +31,15 @@ checksum = "aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484"
 name = "pieces-core-sys"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "cmake",
+]
+
+[[package]]
+name = "pieces-wasm"
+version = "0.1.0"
+dependencies = [
+ "pieces-core-sys",
 ]
 
 [[package]]

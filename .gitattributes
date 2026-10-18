@@ -1,0 +1,7 @@
+# Existing demo metadata uses CRLF. Treat the carriage return as part of the
+# line ending rather than trailing whitespace during Git checks.
+examples/pieces-codemirror/.gitignore whitespace=cr-at-eol
+examples/pieces-codemirror/index.html whitespace=cr-at-eol
+examples/pieces-codemirror/package.json whitespace=cr-at-eol
+examples/pieces-codemirror/package-lock.json whitespace=cr-at-eol
+examples/pieces-codemirror/vite.config.ts whitespace=cr-at-eol

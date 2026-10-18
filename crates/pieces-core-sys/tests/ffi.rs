@@ -53,3 +53,35 @@ fn rejects_out_of_bounds_edits() {
         pieces_document_destroy(document);
     }
 }
+
+#[test]
+fn synchronizes_documents_and_preserves_cursor() {
+    unsafe {
+        let mut left = ptr::null_mut();
+        let mut right = ptr::null_mut();
+        assert_eq!(pieces_document_create(&mut left), PIECES_OK);
+        assert_eq!(pieces_document_create(&mut right), PIECES_OK);
+
+        let text = b"hello";
+        assert_eq!(
+            pieces_document_insert(left, 0, text.as_ptr(), text.len()),
+            PIECES_OK
+        );
+
+        let mut cursor = 0;
+        let mut applied = 0;
+        assert_eq!(
+            pieces_document_sync_from(right, left, 0, &mut cursor, &mut applied),
+            PIECES_OK
+        );
+        assert_eq!(cursor, text.len());
+        assert_eq!(applied, 1);
+
+        let mut length = 0;
+        assert_eq!(pieces_document_size(right, &mut length), PIECES_OK);
+        assert_eq!(length, text.len());
+
+        pieces_document_destroy(left);
+        pieces_document_destroy(right);
+    }
+}
