@@ -98,7 +98,23 @@ public:
 		auto sentinel = new SentinelNode<LeafNodeT>(last, 0);
 		last->next = sentinel;
 	}
-	~BPlusTree() {}
+	BPlusTree(const BPlusTree &) = delete;
+	BPlusTree &operator=(const BPlusTree &) = delete;
+
+	~BPlusTree()
+	{
+		SentinelNode<LeafNodeT> *sentinel = nullptr;
+		if (last && last->next.isSpecial())
+			sentinel = last->next.asSpecial();
+
+		destroyNode(root);
+		delete sentinel;
+
+		root = nullptr;
+		first = nullptr;
+		last = nullptr;
+		sz = 0;
+	}
 
 	size_t size() const { return sz; }
 
@@ -131,6 +147,26 @@ protected:
 	}
 
 private:
+	static void destroyNode(NodeT *node)
+	{
+		if (!node)
+			return;
+
+		if (node->is_leaf)
+		{
+			auto *leaf = static_cast<LeafNodeT *>(node);
+			for (uint8_t i = 0; i < leaf->count; ++i)
+				delete leaf->get(i);
+			delete leaf;
+			return;
+		}
+
+		auto *internal = static_cast<InternalNodeT *>(node);
+		for (uint8_t i = 0; i < internal->count; ++i)
+			destroyNode(internal->subs[i]);
+		delete internal;
+	}
+
 	void insertInternal(InternalNodeT *node, uint8_t index, const K &key, NodeT *child)
 	{
 		if (node->count < ORDER)

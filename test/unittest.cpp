@@ -3,6 +3,36 @@
 #include "simpletext.hpp"
 #include "text.hpp"
 
+namespace
+{
+struct TrackedTreeValue
+{
+	static inline int live = 0;
+	size_t width{1};
+
+	TrackedTreeValue() { ++live; }
+	TrackedTreeValue(const TrackedTreeValue &other) : width(other.width) { ++live; }
+	TrackedTreeValue(TrackedTreeValue &&other) noexcept : width(other.width) { ++live; }
+	~TrackedTreeValue() { --live; }
+
+	size_t size() const { return width; }
+};
+
+struct TrackedTreeKey
+{
+	static inline int live = 0;
+	int value{0};
+
+	TrackedTreeKey() { ++live; }
+	explicit TrackedTreeKey(int value) : value(value) { ++live; }
+	TrackedTreeKey(const TrackedTreeKey &other) : value(other.value) { ++live; }
+	TrackedTreeKey(TrackedTreeKey &&other) noexcept : value(other.value) { ++live; }
+	~TrackedTreeKey() { --live; }
+
+	bool operator<(const TrackedTreeKey &other) const { return value < other.value; }
+};
+}
+
 TEST(PlainTextTest, InsertDeleteAndSlice)
 {
 	PlainText<> text;
@@ -68,4 +98,25 @@ TEST(PlainTextTest, StableAnchor)
 	Anchor anchor = text.toAnchor(2);
 	text.insert(0, "x");
 	EXPECT_EQ(text.toOffset(anchor), 3);
+}
+
+TEST(TreeLifetimeTest, DestroysLeafValuesAfterNodeSplits)
+{
+	TrackedTreeValue::live = 0;
+	{
+		Sequence<size_t, TrackedTreeValue, 4> sequence;
+		for (int i = 0; i < 100; ++i)
+			sequence.insertBefore(sequence.end(), TrackedTreeValue{});
+		EXPECT_EQ(TrackedTreeValue::live, 100);
+	}
+	EXPECT_EQ(TrackedTreeValue::live, 0);
+
+	TrackedTreeKey::live = 0;
+	{
+		OrderedSet<TrackedTreeKey, 4> set;
+		for (int i = 0; i < 100; ++i)
+			set.insert(TrackedTreeKey{i});
+		EXPECT_EQ(TrackedTreeKey::live, 100);
+	}
+	EXPECT_EQ(TrackedTreeKey::live, 0);
 }
