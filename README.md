@@ -1,15 +1,21 @@
 # Pieces
 
-**Pieces** is a novel data structure implementation designed to address a specific challenge in Conflict-free Replicated Data Types (CRDTs) for text editing: supporting undo/redo operations for range formatting.
+Pieces is a C++20 plain-text CRDT. It supports concurrent insertion and deletion,
+stable position anchors, replica synchronization, and selective undo/redo.
 
-Current CRDT implementations for text editing often share a common shortcoming, they do not support undo/redo well. For example, [Peritext](https://www.inkandswitch.com/peritext/) and [colla](https://github.com/nomad/cola) do not support undo/redo; [Loro]() and [Yjs]() only support undo/redo when there is no incoming operations from other peers; [zed](https://zed.dev/blog/crdts) only supports undo/redo for plain text. Specifically, handling overlapping range operations and their history in a distributed environment is complex.
+Text inserted by one operation is stored as a segment and split into pieces as
+later edits arrive. A B+ tree indexes visible and historical positions, while
+anchors continue to identify positions after concurrent edits and deletions.
 
-`Pieces` introduces a new approach to handle these operations efficiently:
+## Build and test
 
-- **Tag-based Range Operations**: Range operations are stored using left and right tags.
-- **History Tracking**: Each tag records its belonging operation and references the newest operation that is older than it.
-- **Performance**: The complexity of range formatting, as well as undo/redo operations, is linear.
+The project uses CMake and vcpkg. Configure with one of the presets in
+`CMakePresets.json`, build it, then run CTest. For example on Windows:
 
-The project is in an early state. A CodeMirror demo is available in `examples/pieces-codemirror`.
+```powershell
+cmake --preset x64-windows
+cmake --build build/x64-windows
+ctest --test-dir build/x64-windows -C Debug --output-on-failure
+```
 
-See [format values and API migration](format-values.md) for integer style keys, document-level value types, clearing styles, and synchronization.
+The WebAssembly target and CodeMirror demo expose the same plain-text API.

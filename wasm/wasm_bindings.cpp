@@ -135,10 +135,7 @@ EMSCRIPTEN_BINDINGS(my_module)
 {
 	enum_<OperationType>("OperationType")
 		.value("Insert", OperationType::Insert)
-		.value("ParagraphHead", OperationType::ParagraphHead)
-		.value("InlineObject", OperationType::InlineObject)
 		.value("Delete", OperationType::Delete)
-		.value("RangeFormat", OperationType::RangeFormat)
 		.value("Undo", OperationType::Undo)
 		.value("Redo", OperationType::Redo);
 
@@ -150,10 +147,6 @@ EMSCRIPTEN_BINDINGS(my_module)
 		.field("replica", &getAnchorReplica, &setAnchorReplica)
 		.field("stamp", &Anchor::stamp)
 		.field("offset", &Anchor::offset);
-
-	value_object<OpenedRange>("OpenedRange")
-		.field("begin", &OpenedRange::begin)
-		.field("end", &OpenedRange::end);
 
 	value_object<ClosedRange>("ClosedRange")
 		.field("begin", &ClosedRange::begin)
@@ -169,23 +162,6 @@ EMSCRIPTEN_BINDINGS(my_module)
 		// Insertion<char16_t> specific fields
 		.field("anchor", &Insertion<char16_t>::anchor)
 		.field("str", &Insertion<char16_t>::str);
-
-	value_object<ParagraphHeadInsert>("ParagraphHeadInsert")
-		// Base Operation fields
-		.field("replica", &getOpReplica, &setOpReplica)
-		.field("stamp", &Operation::stamp)
-		.field("type", &Operation::type)
-		// ParagraphHeadInsert specific fields
-		.field("anchor", &ParagraphHeadInsert::anchor);
-
-	value_object<InlineObjectInsert>("InlineObjectInsert")
-		// Base Operation fields
-		.field("replica", &getOpReplica, &setOpReplica)
-		.field("stamp", &Operation::stamp)
-		.field("type", &Operation::type)
-		// InlineObjectInsert specific fields
-		.field("anchor", &InlineObjectInsert::anchor)
-		.field("id", &InlineObjectInsert::id);
 
 	value_object<Deletion>("Deletion")
 		// Base Operation fields

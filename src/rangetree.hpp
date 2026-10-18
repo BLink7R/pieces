@@ -55,7 +55,7 @@ protected:
 			size_t a_offset = piece_tree.historyOffset(a.anchor);
 			if (a_offset != history_offset)
 				return a_offset < history_offset;
-			// Each tree uses one range kind: opened for styles, closed for deletions.
+			// Deletion ranges use closed boundaries.
 			// Opened endpoints are all reversed; for closed ranges, right-before-left
 			// also orders normal anchors before reversed anchors at equal positions.
 			// new right tag-----  -----new left tag

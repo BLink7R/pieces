@@ -8,9 +8,7 @@
 #include "rangetree.hpp"
 #include "taggedptr.hpp"
 
-// Plain text CRDT core: insert/delete/undo/redo + diff, without any format support.
-// Rich text support is added by the derived RichTextCRDT (see richtextcrdt.hpp), which
-// overrides the protected virtual hooks below to handle RangeFormat operations.
+// Plain text CRDT core: insert/delete/undo/redo + diff.
 template <typename CharT = char>
 class TextCRDT
 {
@@ -23,38 +21,6 @@ protected:
 	OrderedSet<Replica, 4> replicas;
 	PieceTree<4, CharT> piece_tree;
 	RangeTree<4> deletions;
-
-	// Called after placement so range anchors reflect the inserted content.
-	virtual void inheritInsertStyles(typename PieceTree<4, CharT>::Iterator) {}
-
-	// hooks for the derived rich-text class to process RangeFormat operations
-	virtual bool applyFormatOp(const Operation &op)
-	{
-		(void)op;
-		return false;
-	}
-	virtual std::unique_ptr<Operation> exportFormatOp(const StoredRangeOp &) const
-	{
-		return nullptr;
-	}
-	virtual void redoRangeFormat(StoredRangeOp *op)
-	{
-		(void)op;
-		assert(false && "format operation is not supported");
-	}
-	virtual void undoRangeFormat(StoredRangeOp *op)
-	{
-		(void)op;
-		assert(false && "format operation is not supported");
-	}
-
-	// plain text only supports plain text insertion; paragraph head / inline object
-	// insertion is handled by the derived rich-text class.
-	virtual bool applyObjectInsertOp(const Operation &op)
-	{
-		(void)op;
-		return false;
-	}
 
 public:
 	using Iterator = typename PieceTree<4, CharT>::Iterator;
@@ -250,37 +216,12 @@ public:
 					res.push_back(std::make_unique<Insertion<CharT>>(replica.id, i, anchor, String(text_seg->data.get())));
 					break;
 				}
-				case OperationType::ParagraphHead:
-				{
-					const auto *obj = static_cast<const StoredObject<CharT> *>(stored);
-					assert(obj->anchor.seg != nullptr);
-					const auto *parent = obj->anchor.seg;
-					Anchor anchor(parent->operationID(), obj->anchor.offset);
-					res.push_back(std::make_unique<ParagraphHeadInsert>(replica.id, i, anchor));
-					break;
-				}
-				case OperationType::InlineObject:
-				{
-					const auto *obj = static_cast<const StoredObject<CharT> *>(stored);
-					assert(obj->anchor.seg != nullptr);
-					const auto *parent = obj->anchor.seg;
-					Anchor anchor(parent->operationID(), obj->anchor.offset);
-					res.push_back(std::make_unique<InlineObjectInsert>(replica.id, i, anchor, obj->id));
-					break;
-				}
 				case OperationType::Delete:
 				{
 					const auto *del = static_cast<const StoredDeletion *>(stored);
 					StoredAnchor left_anchor = del->left->anchor;
 					StoredAnchor right_anchor = del->right->anchor;
 					res.push_back(std::make_unique<Deletion>(replica.id, i, left_anchor.toAnchor(), right_anchor.toAnchor()));
-					break;
-				}
-				case OperationType::RangeFormat:
-				{
-					auto op = exportFormatOp(*static_cast<const StoredRangeOp *>(stored));
-					if (op)
-						res.push_back(std::move(op));
 					break;
 				}
 				case OperationType::Undo:
@@ -331,11 +272,6 @@ public:
 			return undo(static_cast<const UndoOperation &>(op));
 		case OperationType::Redo:
 			return redo(static_cast<const RedoOperation &>(op));
-		case OperationType::ParagraphHead:
-		case OperationType::InlineObject:
-			return applyObjectInsertOp(op);
-		case OperationType::RangeFormat:
-			return applyFormatOp(op);
 		default:
 			return false;
 		}
@@ -354,7 +290,7 @@ public:
 			return false; // duplicate operation
 
 		segment->anchor = anchor;
-		inheritInsertStyles(piece_tree.insert(segment));
+		piece_tree.insert(segment);
 		return true;
 	}
 
@@ -441,15 +377,10 @@ protected:
 		switch (target->type())
 		{
 		case OperationType::Insert:
-		case OperationType::ParagraphHead:
-		case OperationType::InlineObject:
 			redoInsertion(static_cast<StoredContent *>(target));
 			break;
 		case OperationType::Delete:
 			redoDel(static_cast<StoredDeletion *>(target));
-			break;
-		case OperationType::RangeFormat:
-			redoRangeFormat(static_cast<StoredRangeOp *>(target));
 			break;
 		case OperationType::Undo:
 		case OperationType::Redo:
@@ -469,15 +400,10 @@ protected:
 		switch (target->type())
 		{
 		case OperationType::Insert:
-		case OperationType::ParagraphHead:
-		case OperationType::InlineObject:
 			undoInsertion(static_cast<StoredContent *>(target));
 			break;
 		case OperationType::Delete:
 			undoDel(static_cast<StoredDeletion *>(target));
-			break;
-		case OperationType::RangeFormat:
-			undoRangeFormat(static_cast<StoredRangeOp *>(target));
 			break;
 		case OperationType::Undo:
 		case OperationType::Redo:
@@ -812,9 +738,7 @@ protected:
 			return StoredAnchor();
 
 		auto &seg_ptr = replica->operations[anchor.stamp];
-		if (!seg_ptr || (seg_ptr->type() != OperationType::Insert &&
-						 seg_ptr->type() != OperationType::ParagraphHead &&
-						 seg_ptr->type() != OperationType::InlineObject))
+		if (!seg_ptr || seg_ptr->type() != OperationType::Insert)
 			return StoredAnchor();
 
 		StoredContent *seg = static_cast<StoredContent *>(seg_ptr.get());

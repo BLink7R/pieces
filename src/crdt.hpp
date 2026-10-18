@@ -1,7 +1,6 @@
 ﻿#pragma once
 
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <utility>
 
@@ -38,11 +37,7 @@ struct OperationID
 enum class OperationType : uint8_t
 {
 	Insert,
-	ParagraphHead,
-	InlineObject,
 	Delete,
-	RangeFormat,
-	ParaFormat,
 	Undo,
 	Redo,
 };
@@ -95,28 +90,6 @@ struct Anchor
 	}
 };
 
-// Use OpenedRange for all range styles to provide Word-like insertion behavior:
-// when the styles on either side differ, inserted text inherits the styles on
-// its left. Both endpoints use reversed anchors (before a character), so text
-// inserted at a boundary falls before the range tags, regardless of whether
-// the insertion uses a normal or reversed anchor. This extends ranges ending
-// at that boundary and excludes the new text from ranges starting there.
-//   new right tag───┐┌─────new left tag
-//   old right tag──┐││┌────old left tag
-//  (prev piece] 12 ││││ [next piece)
-// ─────────────────────────────────────────── covered old range op
-// insert pos:   ││
-//      1:normal─┘└─2:reversed
-struct OpenedRange
-{
-	Anchor begin; // reversed anchor
-	Anchor end;	  // reversed anchor
-
-	OpenedRange() = default;
-	OpenedRange(const Anchor &begin, const Anchor &end)
-		: begin(begin), end(end) {}
-};
-
 // Use ClosedRange for deletion operations so that text inserted later at either
 // boundary remains outside the deleted range. The start uses a reversed anchor
 // (before a character), and the end uses a normal anchor (after a character),
@@ -149,39 +122,6 @@ struct Insertion : public Operation
 		: Operation(replica, stamp, OperationType::Insert), anchor(anchor), str(std::move(text)) {}
 };
 
-// insertion of a paragraph head: an atomic size-1 object describing paragraph
-// attributes, placed at the start of the paragraph it annotates.
-// a paragraph head has no external payload id; its data is a newline character.
-struct ParagraphHeadInsert : public Operation
-{
-	Anchor anchor;
-
-	ParagraphHeadInsert() = default;
-	ParagraphHeadInsert(const ReplicaID &replica, uint32_t stamp, const Anchor &anchor)
-		: Operation(replica, stamp, OperationType::ParagraphHead), anchor(anchor) {}
-};
-
-// insertion of a general inline object (image/shape/table/...): atomic size-1.
-// the payload data model is managed out-of-band, the CRDT storage only keeps
-// the id reference.
-struct InlineObjectInsert : public Operation
-{
-	Anchor anchor;
-	std::string id;
-
-	InlineObjectInsert() = default;
-	InlineObjectInsert(const ReplicaID &replica, uint32_t stamp, const Anchor &anchor, std::string id)
-		: Operation(replica, stamp, OperationType::InlineObject), anchor(anchor), id(std::move(id)) {}
-};
-
-// All ranges are inclusive on the left side, but the right side can be inclusive or exclusive.
-// Inclusive operations: deletion
-enum class RangeInterval : uint8_t
-{
-	Inclusive,
-	Exclusive,
-};
-
 struct Deletion : public Operation
 {
 	ClosedRange range;
@@ -191,34 +131,6 @@ struct Deletion : public Operation
 		: Operation(replica, stamp, OperationType::Delete), range(begin, end) {}
 	Deletion(const ReplicaID &replica, uint32_t stamp, const ClosedRange &range)
 		: Operation(replica, stamp, OperationType::Delete), range(range) {}
-};
-
-using StyleKey = int;
-
-// Style ranges use opened boundaries; both anchors must be reversed.
-// Operation receivers validate directions, including anchors received over the wire.
-struct FormatRange
-{
-	Anchor begin;
-	Anchor end;
-
-	FormatRange() = default;
-	FormatRange(const Anchor &begin, const Anchor &end) : begin(begin), end(end) {}
-	FormatRange(const OpenedRange &range) : begin(range.begin), end(range.end) {}
-};
-
-// All formatting operations in a document use the same Value type.
-// nullopt is an explicit clear operation, not a missing operation or a null Value.
-template <typename Value>
-struct Formatting : public Operation
-{
-	FormatRange range;
-	StyleKey key;
-	std::optional<Value> value;
-
-	Formatting(const ReplicaID &replica, uint32_t stamp, StyleKey key,
-			   const FormatRange &range, std::optional<Value> value)
-		: Operation(replica, stamp, OperationType::RangeFormat), range(range), key(key), value(std::move(value)) {}
 };
 
 // one replica can only undo/redo its operation, so only one stamp is needed.

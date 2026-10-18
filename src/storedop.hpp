@@ -137,8 +137,6 @@ struct StoredRedo : public StoredOperation
 	}
 };
 
-// inline shapes and tables are also StoredContents, but has a size of 1
-// the derived classes must have a size >= 1
 struct StoredContent : public UndoRedoableOp
 {
 	StoredAnchor anchor;
@@ -149,12 +147,6 @@ struct StoredContent : public UndoRedoableOp
 	OperationType type() const override
 	{
 		return OperationType::Insert;
-	}
-
-	// whether the content is an inline object (image/shape) instead of plain text
-	virtual bool isObject() const
-	{
-		return false;
 	}
 
 	auto insertContent(StoredContent *content)
@@ -216,45 +208,10 @@ struct StoredRangeOp : public UndoRedoableOp
 
 	OperationType type() const override
 	{
-		return OperationType::RangeFormat;
+		return OperationType::Delete;
 	}
-
-	virtual int styleType() const = 0;
 };
 
 struct StoredDeletion : public StoredRangeOp
 {
-	OperationType type() const override
-	{
-		return OperationType::Delete;
-	}
-
-	int styleType() const override
-	{
-		return 0;
-	}
-};
-
-template <typename T>
-struct StoredFormat : public StoredRangeOp
-{
-	StyleKey key;
-	std::optional<T> value;
-
-	StoredFormat(StyleKey key, std::optional<T> value)
-		: StoredRangeOp(), key(key), value(std::move(value)) {}
-
-	int styleType() const override
-	{
-		return key;
-	}
-};
-
-// format of a paragraph, such as heading, list
-template <typename T>
-struct ParaFormat : public UndoRedoableOp
-{
-	StoredAnchor anchor;
-	int key;
-	T value;
 };

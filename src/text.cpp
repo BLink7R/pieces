@@ -71,14 +71,6 @@ size_t PlainText<CharT>::del(const ClosedRange &range)
 }
 
 template <typename CharT>
-OpenedRange PlainText<CharT>::toOpenedRange(size_t begin, size_t end) const
-{
-	Anchor anchorBegin = doc.reversedAnchor(begin);
-	Anchor anchorEnd = doc.reversedAnchor(end);
-	return OpenedRange(anchorBegin, anchorEnd);
-}
-
-template <typename CharT>
 ClosedRange PlainText<CharT>::toClosedRange(size_t begin, size_t end) const
 {
 	Anchor anchorBegin = doc.reversedAnchor(begin);

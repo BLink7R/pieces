@@ -5,11 +5,9 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
-#include <type_traits>
 #include <vector>
 
 #include "crdt.hpp"
-#include "format.hpp"
 #include "gb+tree.hpp"
 #include "storedop.hpp"
 
@@ -122,19 +120,12 @@ struct PieceInfo
 // Segments are split into pieces according to global offsets.
 // TODO: limit the length of piece, as the split operation is O(n) in the length of piece.
 template <typename CharT>
-inline const CharT *objectPlaceholder();
-
-template <typename CharT>
-inline const CharT *newlinePlaceholder();
-
-template <typename CharT>
 struct Piece
 {
 	StoredContent *seg{nullptr};
 	uint32_t len{0};
 	uint32_t seg_offset{0}; // 0 to seg->size, offset within the segment, not the piece
 	StoredRangeOp *tombStone{nullptr};
-	Formats styles;
 
 	Piece() = default;
 	Piece(StoredContent *seg)
@@ -143,11 +134,7 @@ struct Piece
 		  seg_offset(0) {}
 
 	const CharT *data() const
-	{ // TODO: paragraph head and inline object should have another method to get data
-		if (seg->type() == OperationType::ParagraphHead)
-			return newlinePlaceholder<CharT>();
-		if (seg->isObject())
-			return objectPlaceholder<CharT>();
+	{
 		return static_cast<Segment<CharT> *>(seg)->data.get() + seg_offset;
 	}
 
@@ -168,96 +155,9 @@ struct Piece
 	}
 };
 
-// placeholder char serialized for inline objects.
-// char: single byte 0xFF; char16_t: U+FFFC OBJECT REPLACEMENT CHARACTER.
-template <typename CharT>
-inline const CharT *objectPlaceholder()
-{
-	if constexpr (std::is_same_v<CharT, char>)
-	{
-		static const char placeholder[] = "\xFF";
-		return placeholder;
-	}
-	else
-	{
-		static const char16_t placeholder[] = u"\xFFFC";
-		return placeholder;
-	}
-}
-
-// paragraph head serialized as a newline character: it terminates the paragraph
-// it annotates, so the paragraph head itself renders as a line break.
-template <typename CharT>
-inline const CharT *newlinePlaceholder()
-{
-	if constexpr (std::is_same_v<CharT, char>)
-	{
-		static const char placeholder[] = "\n";
-		return placeholder;
-	}
-	else
-	{
-		static const char16_t placeholder[] = u"\n";
-		return placeholder;
-	}
-}
-
-// inline contents (paragraph head / inline object) are atomic size-1 contents:
-// never split, so a single piece pointer is enough. The payload data model is
-// managed out-of-band (see inlineobj.hpp); the CRDT storage only keeps the id
-// reference and is only responsible for inserting the object into the document.
-template <typename CharT>
-struct StoredObject : public StoredContent
-{
-	std::string id;				  // reference to the external object data
-	Piece<CharT> *piece{nullptr}; // the single piece derived from this object
-
-	StoredObject(std::string id)
-		: StoredContent(), id(std::move(id))
-	{
-		size = 1;
-	}
-
-	bool isObject() const override
-	{
-		return true;
-	}
-};
-
-// paragraph head: atomic size-1 object placed at the start of the paragraph.
-// a paragraph head has no external payload id; it renders as a newline.
-template <typename CharT>
-struct StoredParagraphHead : public StoredObject<CharT>
-{
-	StoredParagraphHead()
-		: StoredObject<CharT>(std::string())
-	{
-	}
-
-	OperationType type() const override
-	{
-		return OperationType::ParagraphHead;
-	}
-};
-
-// general inline object (image/shape/table/...): atomic size-1
-template <typename CharT>
-struct StoredInlineObject : public StoredObject<CharT>
-{
-	using StoredObject<CharT>::StoredObject;
-
-	OperationType type() const override
-	{
-		return OperationType::InlineObject;
-	}
-};
-
-// the first/last piece derived from a content (single piece for inline objects)
 template <typename CharT>
 inline Piece<CharT> *firstPiece(StoredContent *content)
 {
-	if (content->isObject())
-		return static_cast<StoredObject<CharT> *>(content)->piece;
 	auto &pieces = static_cast<Segment<CharT> *>(content)->split_piece;
 	return pieces.empty() ? nullptr : pieces.front();
 }
@@ -265,8 +165,6 @@ inline Piece<CharT> *firstPiece(StoredContent *content)
 template <typename CharT>
 inline Piece<CharT> *lastPiece(StoredContent *content)
 {
-	if (content->isObject())
-		return static_cast<StoredObject<CharT> *>(content)->piece;
 	auto &pieces = static_cast<Segment<CharT> *>(content)->split_piece;
 	return pieces.empty() ? nullptr : pieces.back();
 }
@@ -353,18 +251,11 @@ public:
 	{
 		StoredContent *seg = anchor.seg;
 		Piece<CharT> *piece = nullptr;
-		if (seg->isObject())
-		{ // atomic object, exactly one piece
-			piece = static_cast<StoredObject<CharT> *>(seg)->piece;
-		}
-		else
-		{
-			auto *text_seg = static_cast<Segment<CharT> *>(seg);
-			auto piece_it = text_seg->pieceAt(anchor.offset);
-			if (piece_it == text_seg->split_piece.end())
-				return this->end();
-			piece = *piece_it;
-		}
+		auto *text_seg = static_cast<Segment<CharT> *>(seg);
+		auto piece_it = text_seg->pieceAt(anchor.offset);
+		if (piece_it == text_seg->split_piece.end())
+			return this->end();
+		piece = *piece_it;
 		return piece ? Iterator(piece) : this->end();
 	}
 
@@ -426,10 +317,7 @@ public:
 			piece_it = split(piece_it, offset);
 			piece_it = this->insertBefore(piece_it, new_node);
 		}
-		if (segment->isObject())
-			static_cast<StoredObject<CharT> *>(segment)->piece = &*piece_it;
-		else
-			static_cast<Segment<CharT> *>(segment)->insertPiece(&*piece_it);
+		static_cast<Segment<CharT> *>(segment)->insertPiece(&*piece_it);
 		return piece_it;
 	}
 
