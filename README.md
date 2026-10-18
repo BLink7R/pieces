@@ -1,21 +1,39 @@
 # Pieces
 
-Pieces is a C++20 plain-text CRDT. It supports concurrent insertion and deletion,
-stable position anchors, replica synchronization, and selective undo/redo.
+Pieces is a Rust workspace built around a C++20 plain-text CRDT core. The
+native implementation lives inside the `pieces-core-sys` crate and is compiled
+into a static library by Cargo.
 
-Text inserted by one operation is stored as a segment and split into pieces as
-later edits arrive. A B+ tree indexes visible and historical positions, while
-anchors continue to identify positions after concurrent edits and deletions.
+## Repository layout
+
+```text
+crates/
+  pieces-core-sys/
+    build.rs              CMake integration
+    src/lib.rs            Raw Rust FFI declarations
+    native/
+      include/pieces.h    Stable C ABI
+      src/                C++ CRDT implementation
+      tests/              Native C++ tests
+      wasm/               Existing WebAssembly adapter
+```
+
+The workspace is ready for additional Rust crates without moving the native
+core again.
 
 ## Build and test
 
-The project uses CMake and vcpkg. Configure with one of the presets in
-`CMakePresets.json`, build it, then run CTest. For example on Windows:
+The native build requires the header-only `stduuid` dependency. Point Cargo at
+its include directory directly:
 
 ```powershell
-cmake --preset x64-windows
-cmake --build build/x64-windows
-ctest --test-dir build/x64-windows -C Debug --output-on-failure
+$env:PIECES_STDUUID_INCLUDE_DIR = "C:\path\to\include"
+cargo test --workspace
 ```
 
-The WebAssembly target and CodeMirror demo expose the same plain-text API.
+Alternatively, set `VCPKG_ROOT`; the crate passes its CMake toolchain to the
+native build, which uses the manifest at
+`crates/pieces-core-sys/native/vcpkg.json`.
+
+Native C++ tests remain available through the nested CMake project by enabling
+`PIECES_BUILD_TESTS`.

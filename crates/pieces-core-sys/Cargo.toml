@@ -1,0 +1,11 @@
+[package]
+name = "pieces-core-sys"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+links = "pieces_core"
+build = "build.rs"
+description = "Native bindings for the Pieces plain-text CRDT core"
+
+[build-dependencies]
+cmake = "0.1"
