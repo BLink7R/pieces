@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cassert>
+#include <map>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -18,15 +19,7 @@ struct StoredDeletion;
 struct Replica
 {
 	ReplicaID id{};
-	// TODO: change to map to save space
-	mutable std::vector<std::unique_ptr<StoredOperation>> operations; // created segments
-
-	uint32_t maxStamp() const
-	{
-		if (operations.empty())
-			return 0;
-		return static_cast<uint32_t>(operations.size());
-	}
+	mutable std::map<uint32_t, std::unique_ptr<StoredOperation>> operations;
 
 	bool operator<(const Replica &other) const
 	{

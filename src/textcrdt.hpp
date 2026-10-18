@@ -178,7 +178,7 @@ public:
 		for (const auto &replica : replicas)
 		{
 			if (!replica.id.is_nil() && !replica.operations.empty())
-				res.push_back({replica.id, static_cast<uint32_t>(replica.operations.size() - 1)});
+				res.push_back({replica.id, replica.operations.rbegin()->first});
 		}
 		return res;
 	}
@@ -188,21 +188,20 @@ public:
 		std::vector<std::unique_ptr<Operation>> res;
 		for (const auto &replica : replicas)
 		{
-			uint32_t start_stamp = 2; // start from 2, as 1 is initial EOF segment
+			auto start = replica.operations.lower_bound(2); // stamp 1 is the initial EOF segment
 			for (const auto &opID : frontline)
 			{
 				if (opID.replica == replica.id)
 				{
-					start_stamp = std::max(start_stamp, opID.stamp + 1);
+					start = replica.operations.upper_bound(opID.stamp);
 					break;
 				}
 			}
 
-			for (uint32_t i = start_stamp; i < replica.operations.size(); ++i)
+			for (auto it = start; it != replica.operations.end(); ++it)
 			{
-				const auto *stored = replica.operations[i].get();
-				if (!stored)
-					continue;
+				const uint32_t stamp = it->first;
+				const auto *stored = it->second.get();
 
 				switch (stored->type())
 				{
@@ -213,7 +212,7 @@ public:
 					const auto *parent = content->anchor.seg;
 					Anchor anchor(parent->operationID(), content->anchor.offset);
 					const auto *text_seg = static_cast<const Segment<CharT> *>(content);
-					res.push_back(std::make_unique<Insertion<CharT>>(replica.id, i, anchor, String(text_seg->data.get())));
+					res.push_back(std::make_unique<Insertion<CharT>>(replica.id, stamp, anchor, String(text_seg->data.get())));
 					break;
 				}
 				case OperationType::Delete:
@@ -221,19 +220,19 @@ public:
 					const auto *del = static_cast<const StoredDeletion *>(stored);
 					StoredAnchor left_anchor = del->left->anchor;
 					StoredAnchor right_anchor = del->right->anchor;
-					res.push_back(std::make_unique<Deletion>(replica.id, i, left_anchor.toAnchor(), right_anchor.toAnchor()));
+					res.push_back(std::make_unique<Deletion>(replica.id, stamp, left_anchor.toAnchor(), right_anchor.toAnchor()));
 					break;
 				}
 				case OperationType::Undo:
 				{
 					const auto *undo = static_cast<const StoredUndo *>(stored);
-					res.push_back(std::make_unique<UndoOperation>(replica.id, i, undo->target->operationID()));
+					res.push_back(std::make_unique<UndoOperation>(replica.id, stamp, undo->target->operationID()));
 					break;
 				}
 				case OperationType::Redo:
 				{
 					const auto *redo = static_cast<const StoredRedo *>(stored);
-					res.push_back(std::make_unique<RedoOperation>(replica.id, i, redo->target->operationID()));
+					res.push_back(std::make_unique<RedoOperation>(replica.id, stamp, redo->target->operationID()));
 					break;
 				}
 				default:
@@ -325,9 +324,10 @@ public:
 		auto replica_it = replicas.find(op.target.replica);
 		if (replica_it == replicas.end())
 			return false;
-		if (replica_it->operations.size() <= op.target.stamp)
+		auto target_it = replica_it->operations.find(op.target.stamp);
+		if (target_it == replica_it->operations.end())
 			return false;
-		StoredOperation *target = replica_it->operations[op.target.stamp].get();
+		StoredOperation *target = target_it->second.get();
 		if (target->type() == OperationType::Undo)
 		{
 			target = static_cast<StoredUndo *>(target)->target;
@@ -349,9 +349,10 @@ public:
 		auto replica_it = replicas.find(op.target.replica);
 		if (replica_it == replicas.end())
 			return false;
-		if (replica_it->operations.size() <= op.target.stamp)
+		auto target_it = replica_it->operations.find(op.target.stamp);
+		if (target_it == replica_it->operations.end())
 			return false;
-		StoredOperation *target = replica_it->operations[op.target.stamp].get();
+		StoredOperation *target = target_it->second.get();
 		if (target->type() == OperationType::Undo)
 		{
 			target = static_cast<StoredUndo *>(target)->target;
@@ -734,10 +735,11 @@ protected:
 			return StoredAnchor();
 
 		auto replica = replica_it;
-		if (anchor.stamp >= replica->operations.size())
+		auto operation_it = replica->operations.find(anchor.stamp);
+		if (operation_it == replica->operations.end())
 			return StoredAnchor();
 
-		auto &seg_ptr = replica->operations[anchor.stamp];
+		auto &seg_ptr = operation_it->second;
 		if (!seg_ptr || seg_ptr->type() != OperationType::Insert)
 			return StoredAnchor();
 
@@ -759,15 +761,13 @@ protected:
 		requires std::is_base_of_v<StoredOperation, T>
 	T *storeOp(const Replica *replica, uint32_t stamp, Args &&...args)
 	{
-		if (stamp < replica->maxStamp())
+		auto stored = std::make_unique<T>(std::forward<Args>(args)...);
+		auto [it, inserted] = replica->operations.emplace(stamp, std::move(stored));
+		if (!inserted)
 			return nullptr; // duplicate operation
 		lamport_stamp = std::max(lamport_stamp, stamp) + 1;
 
-		replica->operations.resize(stamp + 1);
-		assert(replica->operations[stamp] == nullptr);
-		replica->operations[stamp] = std::make_unique<T>(std::forward<Args>(args)...);
-
-		T *op = static_cast<T *>(replica->operations[stamp].get());
+		T *op = static_cast<T *>(it->second.get());
 		op->replica = replica;
 		op->stamp = stamp;
 		return op;

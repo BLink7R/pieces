@@ -31,6 +31,16 @@ struct TrackedTreeKey
 
 	bool operator<(const TrackedTreeKey &other) const { return value < other.value; }
 };
+
+class InspectableTextCRDT : public TextCRDT<char>
+{
+public:
+	size_t operationCount(const ReplicaID &replica_id) const
+	{
+		auto replica = replicas.find(replica_id);
+		return replica == replicas.end() ? 0 : replica->operations.size();
+	}
+};
 }
 
 TEST(PlainTextTest, InsertDeleteAndSlice)
@@ -119,4 +129,22 @@ TEST(TreeLifetimeTest, DestroysLeafValuesAfterNodeSplits)
 		EXPECT_EQ(TrackedTreeKey::live, 100);
 	}
 	EXPECT_EQ(TrackedTreeKey::live, 0);
+}
+
+TEST(ReplicaTest, StoresOnlyExistingOperations)
+{
+	InspectableTextCRDT doc;
+	const ReplicaID remote = generateReplicaID();
+	const Anchor eof = doc.insertAnchor(0);
+
+	EXPECT_TRUE(doc.apply(Insertion<char>(remote, 1000000, eof, "later")));
+	EXPECT_TRUE(doc.apply(Insertion<char>(remote, 10, eof, "earlier")));
+	EXPECT_EQ(doc.operationCount(remote), 2);
+	EXPECT_FALSE(doc.apply(Insertion<char>(remote, 10, eof, "duplicate")));
+	EXPECT_EQ(doc.operationCount(remote), 2);
+
+	auto operations = doc.diff({});
+	ASSERT_EQ(operations.size(), 2);
+	EXPECT_EQ(operations[0]->stamp, 10);
+	EXPECT_EQ(operations[1]->stamp, 1000000);
 }

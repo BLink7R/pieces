@@ -254,9 +254,10 @@ public:
 		// }
 		for (const auto &replica : replicas)
 		{
-			for (const auto &op : replica.operations)
+			for (const auto &entry : replica.operations)
 			{
-				if (op && op->type() == OperationType::Delete)
+				const auto &op = entry.second;
+				if (op->type() == OperationType::Delete)
 				{
 					auto *del = static_cast<StoredDeletion *>(op.get());
 					// 如果删除操作已被撤销，则不计入
