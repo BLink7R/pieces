@@ -39,7 +39,7 @@ unsafe extern "C" {
     pub fn pieces_document_redo(document: *mut PiecesDocument) -> c_int;
     pub fn pieces_document_sync_from(
         document: *mut PiecesDocument,
-        source: *mut PiecesDocument,
+        source: *const PiecesDocument,
         cursor: usize,
         out_cursor: *mut usize,
         out_applied_operations: *mut usize,

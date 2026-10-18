@@ -8,6 +8,7 @@ into a static library by Cargo.
 
 ```text
 crates/
+  pieces-core/          Safe async Rust API
   pieces-core-sys/
     build.rs              CMake integration
     src/lib.rs            Raw Rust FFI declarations
@@ -24,6 +25,21 @@ examples/
 
 The workspace is ready for additional Rust crates without moving the native
 core again.
+
+`pieces-core` is the API intended for Rust callers. Documents are cloneable
+handles backed by an asynchronous reader/writer lock: reads may overlap, while
+editing and synchronization acquire exclusive access.
+
+```rust,no_run
+# async fn example() -> pieces_core::Result<()> {
+let document = pieces_core::Document::new()?;
+document.write().await.insert(0, "hello")?;
+
+let reader = document.read().await;
+assert_eq!(reader.text()?, "hello");
+# Ok(())
+# }
+```
 
 ## Build and test
 

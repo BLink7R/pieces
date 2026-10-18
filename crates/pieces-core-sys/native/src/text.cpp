@@ -245,13 +245,13 @@ void PlainText<CharT>::apply(const std::vector<std::unique_ptr<Operation>> &ops)
 }
 
 template <typename CharT>
-std::vector<OperationID> PlainText<CharT>::frontline()
+std::vector<OperationID> PlainText<CharT>::frontline() const
 {
 	return doc.frontline();
 }
 
 template <typename CharT>
-std::vector<std::unique_ptr<Operation>> PlainText<CharT>::diff(const std::vector<OperationID> &frontline)
+std::vector<std::unique_ptr<Operation>> PlainText<CharT>::diff(const std::vector<OperationID> &frontline) const
 {
 	return doc.diff(frontline);
 }

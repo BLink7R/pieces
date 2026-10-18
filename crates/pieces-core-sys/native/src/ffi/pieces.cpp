@@ -162,7 +162,7 @@ extern "C" pieces_status pieces_document_redo(pieces_document *document)
 
 extern "C" pieces_status pieces_document_sync_from(
 	pieces_document *document,
-	pieces_document *source,
+	const pieces_document *source,
 	size_t cursor,
 	size_t *out_cursor,
 	size_t *out_applied_operations)

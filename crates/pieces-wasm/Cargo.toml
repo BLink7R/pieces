@@ -6,4 +6,4 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-pieces-core-sys = { path = "../pieces-core-sys" }
+pieces-core = { path = "../pieces-core" }

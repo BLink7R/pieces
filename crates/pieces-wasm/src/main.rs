@@ -1,16 +1,15 @@
-use pieces_core_sys as ffi;
-use std::{alloc, ptr};
+use pieces_core::{Document as CoreDocument, Error};
+use std::{alloc, ptr, slice, str};
 
+const OK: i32 = 0;
+const INVALID_ARGUMENT: i32 = 1;
+const INVALID_OFFSET: i32 = 2;
+const BUFFER_TOO_SMALL: i32 = 3;
+const INTERNAL_ERROR: i32 = 255;
 const ERROR: usize = usize::MAX;
 
 pub struct Document {
-    raw: *mut ffi::PiecesDocument,
-}
-
-impl Drop for Document {
-    fn drop(&mut self) {
-        unsafe { ffi::pieces_document_destroy(self.raw) };
-    }
+    value: CoreDocument,
 }
 
 fn main() {}
@@ -34,11 +33,10 @@ pub unsafe extern "C" fn pieces_wasm_dealloc(pointer: *mut u8, capacity: usize) 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pieces_wasm_document_new() -> *mut Document {
-    let mut raw = ptr::null_mut();
-    if unsafe { ffi::pieces_document_create(&mut raw) } != ffi::PIECES_OK {
-        return ptr::null_mut();
+    match CoreDocument::new() {
+        Ok(value) => Box::into_raw(Box::new(Document { value })),
+        Err(_) => ptr::null_mut(),
     }
-    Box::into_raw(Box::new(Document { raw }))
 }
 
 #[unsafe(no_mangle)]
@@ -53,12 +51,11 @@ pub unsafe extern "C" fn pieces_wasm_document_size(document: *const Document) ->
     let Some(document) = (unsafe { document.as_ref() }) else {
         return ERROR;
     };
-    let mut size = 0;
-    if unsafe { ffi::pieces_document_size(document.raw, &mut size) } == ffi::PIECES_OK {
-        size
-    } else {
-        ERROR
-    }
+    document
+        .value
+        .try_read()
+        .and_then(|reader| reader.len())
+        .unwrap_or(ERROR)
 }
 
 #[unsafe(no_mangle)]
@@ -68,10 +65,22 @@ pub unsafe extern "C" fn pieces_wasm_document_read(
     capacity: usize,
 ) -> i32 {
     let Some(document) = (unsafe { document.as_ref() }) else {
-        return ffi::PIECES_INVALID_ARGUMENT;
+        return INVALID_ARGUMENT;
     };
-    let mut length = 0;
-    unsafe { ffi::pieces_document_read(document.raw, buffer, capacity, &mut length) }
+    let text = match document.value.try_read().and_then(|reader| reader.text()) {
+        Ok(text) => text,
+        Err(error) => return error_status(error),
+    };
+    if capacity < text.len() {
+        return BUFFER_TOO_SMALL;
+    }
+    if !text.is_empty() && buffer.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    if !text.is_empty() {
+        unsafe { ptr::copy_nonoverlapping(text.as_ptr(), buffer, text.len()) };
+    }
+    OK
 }
 
 #[unsafe(no_mangle)]
@@ -81,10 +90,24 @@ pub unsafe extern "C" fn pieces_wasm_document_insert(
     text: *const u8,
     length: usize,
 ) -> i32 {
-    let Some(document) = (unsafe { document.as_mut() }) else {
-        return ffi::PIECES_INVALID_ARGUMENT;
+    let Some(document) = (unsafe { document.as_ref() }) else {
+        return INVALID_ARGUMENT;
     };
-    unsafe { ffi::pieces_document_insert(document.raw, offset, text, length) }
+    if text.is_null() && length != 0 {
+        return INVALID_ARGUMENT;
+    }
+    let text = if length == 0 {
+        ""
+    } else {
+        match str::from_utf8(unsafe { slice::from_raw_parts(text, length) }) {
+            Ok(text) => text,
+            Err(_) => return INVALID_ARGUMENT,
+        }
+    };
+    match document.value.try_write() {
+        Ok(mut writer) => result_status(writer.insert(offset, text)),
+        Err(error) => error_status(error),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -93,54 +116,65 @@ pub unsafe extern "C" fn pieces_wasm_document_delete(
     begin: usize,
     end: usize,
 ) -> i32 {
-    let Some(document) = (unsafe { document.as_mut() }) else {
-        return ffi::PIECES_INVALID_ARGUMENT;
+    let Some(document) = (unsafe { document.as_ref() }) else {
+        return INVALID_ARGUMENT;
     };
-    unsafe { ffi::pieces_document_delete(document.raw, begin, end) }
+    match document.value.try_write() {
+        Ok(mut writer) => result_status(writer.delete(begin, end)),
+        Err(error) => error_status(error),
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pieces_wasm_document_undo(document: *mut Document) -> i32 {
-    let Some(document) = (unsafe { document.as_mut() }) else {
-        return ffi::PIECES_INVALID_ARGUMENT;
+    let Some(document) = (unsafe { document.as_ref() }) else {
+        return INVALID_ARGUMENT;
     };
-    unsafe { ffi::pieces_document_undo(document.raw) }
+    match document.value.try_write() {
+        Ok(mut writer) => result_status(writer.undo()),
+        Err(error) => error_status(error),
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pieces_wasm_document_redo(document: *mut Document) -> i32 {
-    let Some(document) = (unsafe { document.as_mut() }) else {
-        return ffi::PIECES_INVALID_ARGUMENT;
+    let Some(document) = (unsafe { document.as_ref() }) else {
+        return INVALID_ARGUMENT;
     };
-    unsafe { ffi::pieces_document_redo(document.raw) }
+    match document.value.try_write() {
+        Ok(mut writer) => result_status(writer.redo()),
+        Err(error) => error_status(error),
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pieces_wasm_document_sync_from(
     document: *mut Document,
-    source: *mut Document,
+    source: *const Document,
     cursor: usize,
 ) -> usize {
-    let Some(document) = (unsafe { document.as_mut() }) else {
+    let Some(document) = (unsafe { document.as_ref() }) else {
         return ERROR;
     };
-    let Some(source) = (unsafe { source.as_mut() }) else {
+    let Some(source) = (unsafe { source.as_ref() }) else {
         return ERROR;
     };
-    let mut updated_cursor = 0;
-    let mut applied = 0;
-    let status = unsafe {
-        ffi::pieces_document_sync_from(
-            document.raw,
-            source.raw,
-            cursor,
-            &mut updated_cursor,
-            &mut applied,
-        )
-    };
-    if status == ffi::PIECES_OK {
-        updated_cursor
-    } else {
-        ERROR
+    document
+        .value
+        .try_sync_from(&source.value, cursor)
+        .map(|result| result.cursor)
+        .unwrap_or(ERROR)
+}
+
+fn result_status(result: pieces_core::Result<()>) -> i32 {
+    result.map_or_else(error_status, |()| OK)
+}
+
+fn error_status(error: Error) -> i32 {
+    match error {
+        Error::InvalidArgument | Error::InvalidUtf8 => INVALID_ARGUMENT,
+        Error::InvalidOffset | Error::InvalidTextBoundary => INVALID_OFFSET,
+        Error::BufferTooSmall => BUFFER_TOO_SMALL,
+        Error::Busy | Error::Native(_) => INTERNAL_ERROR,
     }
 }

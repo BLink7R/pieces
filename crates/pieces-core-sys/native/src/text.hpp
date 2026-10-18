@@ -50,6 +50,6 @@ public:
 	ReplicaID origin() const;
 	bool apply(const Operation &op);
 	void apply(const std::vector<std::unique_ptr<Operation>> &ops);
-	std::vector<OperationID> frontline();
-	std::vector<std::unique_ptr<Operation>> diff(const std::vector<OperationID> &frontline = {});
+	std::vector<OperationID> frontline() const;
+	std::vector<std::unique_ptr<Operation>> diff(const std::vector<OperationID> &frontline = {}) const;
 };

@@ -1,0 +1,13 @@
+[package]
+name = "pieces-core"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Safe asynchronous Rust API for the Pieces plain-text CRDT core"
+
+[dependencies]
+pieces-core-sys = { path = "../pieces-core-sys" }
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
