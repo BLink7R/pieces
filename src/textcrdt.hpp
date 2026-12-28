@@ -394,7 +394,8 @@ public:
 		if (replica_it == replicas.end())
 			return false;
 		StoredOperation *target = replica_it->findOperation(op.target.stamp);
-		if (!target) return false;
+		if (!target)
+			return false;
 		if (target->type() == OperationType::Undo)
 		{
 			target = static_cast<StoredUndo *>(target)->target;
@@ -417,7 +418,8 @@ public:
 		if (replica_it == replicas.end())
 			return false;
 		StoredOperation *target = replica_it->findOperation(op.target.stamp);
-		if (!target) return false;
+		if (!target)
+			return false;
 		if (target->type() == OperationType::Undo)
 		{
 			target = static_cast<StoredUndo *>(target)->target;
@@ -491,7 +493,7 @@ protected:
 		target->undoredo = op;
 	}
 
-		void redoDel(StoredDeletion *target)
+	void redoDel(StoredDeletion *target)
 	{
 		assert(target->left->status == TagStatus::Undone && target->right->status == TagStatus::Undone);
 		auto left_piece = piece_tree.find(target->left->anchor);

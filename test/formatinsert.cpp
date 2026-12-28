@@ -225,6 +225,44 @@ TEST(FormatInsertionTest, CoincidentRightAnchorsStayOrderedAfterInsert)
 	EXPECT_EQ(doc.explicitStyle(1, 2), 9);
 }
 
+TEST(FormatInsertionTest, NewerAdjacentStyleDoesNotBlockUndoOrRedo)
+{
+	for (bool clear : {false, true})
+	{
+		SCOPED_TRACE(::testing::Message() << "clear=" << clear);
+		RichText<int> doc;
+		doc.insert(0, "abcd");
+		if (clear)
+			doc.format(1, 0, 4, 5);
+		const std::optional<int> original = clear ? std::optional<int>(5) : std::nullopt;
+		const std::optional<int> value = clear ? std::nullopt : std::optional<int>(7);
+		Formatting<int> left(generateReplicaID(), 10, 1, doc.toOpenedRange(0, 2), value);
+		Formatting<int> right(generateReplicaID(), 20, 1, doc.toOpenedRange(2, 4), 8);
+		// Deliver the newer operation first. It starts at, not inside, the left range.
+		ASSERT_TRUE(doc.apply(right));
+		ASSERT_TRUE(doc.apply(left));
+		EXPECT_EQ(doc.explicitStyle(1, 1), value);
+		const OperationID target{left.replica, left.stamp};
+		ASSERT_TRUE(doc.apply(UndoOperation(left.replica, 30, target)));
+		EXPECT_EQ(doc.explicitStyle(1, 0), original);
+		EXPECT_EQ(doc.explicitStyle(1, 1), original);
+		EXPECT_EQ(doc.explicitStyle(1, 2), 8);
+
+		doc.insert(2, "X");
+		EXPECT_EQ(doc.explicitStyle(1, 2), original);
+		RichText<int> replay(doc.origin());
+		replay.apply(doc.diff()); // Lamport order: left, then right
+		for (size_t i = 0; i < doc.size(); ++i)
+			EXPECT_EQ(doc.explicitStyle(1, i), replay.explicitStyle(1, i));
+
+		ASSERT_TRUE(doc.apply(RedoOperation(left.replica, 40, target)));
+		EXPECT_EQ(doc.explicitStyle(1, 2), value);
+		EXPECT_EQ(doc.explicitStyle(1, 3), 8);
+		ASSERT_TRUE(doc.apply(UndoOperation(left.replica, 50, target)));
+		EXPECT_EQ(doc.explicitStyle(1, 2), original);
+	}
+}
+
 TEST(FormatInsertionTest, ConcurrentEditingMatchesRangeOracle)
 {
 	struct Record { OperationID id; FormatRange range; int key; std::optional<int> value; };

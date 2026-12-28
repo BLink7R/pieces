@@ -21,6 +21,7 @@ private:
 		int style_key = target->styleType();
 		auto left_piece = Base::piece_tree.find(target->left->anchor);
 		auto right_piece = Base::piece_tree.find(target->right->anchor);
+		--right_piece;
 
 		// Update tag->old for left and right boundary pieces by checking first and last pieces
 		// inside the deletion. We do not check pieces outside the deletion range because it
@@ -39,7 +40,7 @@ private:
 			}
 			else if (op->left->old == nullptr || *op->left->old < *target)
 			{
-				assert(op->left->status == TagStatus::Active && "tombStone should be Active");
+				assert(op->left->status == TagStatus::Active && "style should be Active");
 				target->left->old = op->left->old;
 			}
 		}
@@ -57,7 +58,7 @@ private:
 			}
 			else if (op->right->old == nullptr || *op->right->old < *target)
 			{
-				assert(op->right->status == TagStatus::Active && "tombStone should be Active");
+				assert(op->right->status == TagStatus::Active && "style should be Active");
 				target->right->old = op->right->old;
 			}
 		}
