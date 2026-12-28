@@ -36,6 +36,27 @@ TEST(FormatInsertionTest, BoundarySemantics)
 	}
 }
 
+TEST(FormatInsertionTest, SharedRightBoundaryExtendsStyleButNotDeletion)
+{
+	RichText<int> doc;
+	doc.insert(0, "abcd");
+	doc.format(1, 0, 2, 7);
+	doc.format(1, 2, 4, 8);
+	auto gap = doc.toAnchor(2);
+	Deletion del(generateReplicaID(), 10, doc.toClosedRange(0, 2));
+	ASSERT_TRUE(doc.apply(del));
+	// The hidden left neighbor supplies the style, but its deletion ends here.
+	ASSERT_TRUE(doc.apply(Insertion<char>(generateReplicaID(), 9, gap, "X")));
+	EXPECT_EQ(doc.toString(), "Xcd");
+	EXPECT_EQ(doc.explicitStyle(1, 0), 7);
+	EXPECT_EQ(doc.explicitStyle(1, 1), 8);
+
+	RichText<int> replay(doc.origin());
+	replay.apply(doc.diff()); // insertion before deletion
+	EXPECT_EQ(replay.toString(), doc.toString());
+	EXPECT_EQ(replay.explicitStyle(1, 0), 7);
+}
+
 TEST(FormatInsertionTest, InheritsLatestFormatAtSharedRightBoundary)
 {
 	RichText<int> doc;

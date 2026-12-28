@@ -131,28 +131,6 @@ private:
 	}
 
 protected:
-	void inheritInsertStyles(typename Base::Iterator inserted) override
-	{
-		if (inserted == Base::piece_tree.begin())
-			return; // range starts are anchored before existing content
-
-		auto left = inserted;
-		--left;
-		inserted->styles = left->styles;
-		const size_t position = inserted.position().total;
-		for (const auto &[key, previous] : left->styles.toVector())
-		{
-			auto *current = previous;
-			// A normal right anchor stays before the insertion; a reversed one
-			// moves with the following content. Uncover older operations until
-			// the winning range actually contains the new piece.
-			while (current && Base::piece_tree.historyOffset(current->right->anchor) <= position)
-				current = current->right->old;
-			if (current != previous)
-				inserted->styles.set(key, current);
-		}
-	}
-
 	bool applyFormatOp(const Operation &op) override
 	{
 		const auto *format_op = dynamic_cast<const Formatting<Value> *>(&op);
@@ -202,7 +180,7 @@ public:
 	// insert an atomic size-1 paragraph head (describes paragraph attributes)
 	bool insertParagraphHead(const ParagraphHeadInsert &op)
 	{
-		return insertObjectImpl<StoredParagraphHead<CharT>>(op.replica, op.stamp, op.anchor);
+		return Base::template insertContent<StoredParagraphHead<CharT>>(op.replica, op.stamp, op.anchor);
 	}
 
 	// insert an atomic size-1 inline object (image/shape/table/...)
@@ -210,7 +188,7 @@ public:
 	{
 		if (op.id.empty())
 			return false; // no-op
-		return insertObjectImpl<StoredInlineObject<CharT>>(op.replica, op.stamp, op.anchor, op.id);
+		return Base::template insertContent<StoredInlineObject<CharT>>(op.replica, op.stamp, op.anchor, op.id);
 	}
 
 	std::optional<Value> explicitStyle(typename Base::Iterator it, StyleKey key) const
@@ -245,23 +223,6 @@ public:
 		stored_op->right = &*right_it;
 
 		redoFormat(stored_op);
-		return true;
-	}
-
-private:
-	template <typename T, typename... Args>
-	bool insertObjectImpl(const ReplicaID &replica, uint32_t stamp, const Anchor &anchor, Args &&...args)
-	{
-		auto stored_anchor = Base::toStored(anchor);
-		if (stored_anchor.seg == nullptr)
-			return false; // invalid anchor
-
-		T *segment = Base::template storeOp<T>(replica, stamp, std::forward<Args>(args)...);
-		if (segment == nullptr)
-			return false; // duplicate operation
-
-		segment->anchor = stored_anchor;
-		inheritInsertStyles(Base::piece_tree.insert(segment));
 		return true;
 	}
 };

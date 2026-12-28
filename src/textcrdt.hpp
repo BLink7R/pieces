@@ -24,8 +24,22 @@ protected:
 	PieceTree<4, CharT> piece_tree;
 	RangeTree<4> deletions;
 
-	// Called after placement so range anchors reflect the inserted content.
-	virtual void inheritInsertStyles(typename PieceTree<4, CharT>::Iterator) {}
+	// Text, paragraph heads and inline objects share placement and inheritance.
+	template <typename T, typename... Args>
+	bool insertContent(const ReplicaID &replica, uint32_t stamp, const Anchor &anchor, Args &&...args)
+	{
+		auto stored_anchor = toStored(anchor);
+		if (stored_anchor.seg == nullptr)
+			return false; // invalid anchor
+
+		T *segment = storeOp<T>(replica, stamp, std::forward<Args>(args)...);
+		if (segment == nullptr)
+			return false; // duplicate operation
+
+		segment->anchor = stored_anchor;
+		piece_tree.insert(segment);
+		return true;
+	}
 
 	// hooks for the derived rich-text class to process RangeFormat operations
 	virtual bool applyFormatOp(const Operation &op)
@@ -345,17 +359,7 @@ public:
 	{
 		if (op.str.empty())
 			return false; // no-op
-		auto anchor = toStored(op.anchor);
-		if (anchor.seg == nullptr)
-			return false; // invalid anchor
-
-		StoredContent *segment = storeOp<Segment<CharT>>(op.replica, op.stamp, op.str);
-		if (segment == nullptr)
-			return false; // duplicate operation
-
-		segment->anchor = anchor;
-		inheritInsertStyles(piece_tree.insert(segment));
-		return true;
+		return insertContent<Segment<CharT>>(op.replica, op.stamp, op.anchor, op.str);
 	}
 
 	bool del(const Deletion &op)

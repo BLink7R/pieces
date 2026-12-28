@@ -133,7 +133,7 @@ struct Piece
 	StoredContent *seg{nullptr};
 	uint32_t len{0};
 	uint32_t seg_offset{0}; // 0 to seg->size, offset within the segment, not the piece
-	StoredRangeOp *tombStone{nullptr};
+	StoredRangeOp *tombStone{nullptr}; // newest covering deletion, even if the insertion is newer
 	Formats styles;
 
 	Piece() = default;
@@ -153,7 +153,22 @@ struct Piece
 
 	bool isRemoved() const
 	{
-		return tombStone != nullptr;
+		// A synthetic deletion for undoing this insertion shares its identity.
+		return tombStone && !(*tombStone < *seg);
+	}
+
+	void inheritFromLeft(const Piece &left)
+	{
+		// Opened style ranges follow the character on the right, so the new
+		// piece shares the left neighbor's entire COW table (empty for plain text).
+		styles = left.styles;
+
+		// Closed right anchors stay with the last character on the left.
+		// At such a boundary an older deletion may still span the gap.
+		tombStone = left.tombStone;
+		const StoredAnchor end(left.seg, static_cast<int32_t>(left.seg_offset + left.len));
+		while (tombStone && tombStone->right->anchor == end)
+			tombStone = tombStone->right->old;
 	}
 
 	PieceInfo size() const
@@ -383,7 +398,6 @@ public:
 		assert(piece_it != this->end());
 		int32_t offset = static_cast<int32_t>(anchor.segOffset() - piece_it->seg_offset);
 		auto conflict_it = parent->insertContent(segment);
-		Piece<CharT> new_node(segment);
 		// handle insertion ambiguity
 		if (offset == 0)
 		{ // for reversed anchor
@@ -401,7 +415,7 @@ public:
 					piece = firstPiece<CharT>(after);
 				}
 			}
-			piece_it = this->insertBefore(Iterator(piece), new_node);
+			piece_it = Iterator(piece);
 		}
 		else if (offset == piece_it->len)
 		{ // for normal anchor
@@ -419,13 +433,21 @@ public:
 					piece = lastPiece<CharT>(before);
 				}
 			}
-			piece_it = this->insertAfter(Iterator(piece), new_node);
+			piece_it = Iterator(piece);
+			++piece_it;
 		}
 		else
-		{
 			piece_it = split(piece_it, offset);
-			piece_it = this->insertBefore(piece_it, new_node);
+
+		// Resolve the actual gap first, then let insertBefore index the final visibility.
+		Piece<CharT> new_node(segment);
+		if (piece_it.position().total != 0)
+		{
+			auto left = piece_it;
+			--left;
+			new_node.inheritFromLeft(*left);
 		}
+		piece_it = this->insertBefore(piece_it, std::move(new_node));
 		if (segment->isObject())
 			static_cast<StoredObject<CharT> *>(segment)->piece = &*piece_it;
 		else

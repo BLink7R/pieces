@@ -22,6 +22,116 @@ TEST(PlainTextTest, DeleteRange)
 	EXPECT_EQ(text.toString(), "abef");
 }
 
+TEST(DeletionInsertionTest, OperationOrderNotDeliveryOrderDeterminesVisibility)
+{
+	const auto low = *ReplicaID::from_string("00000000-0000-0000-0000-000000000001");
+	const auto high = *ReplicaID::from_string("00000000-0000-0000-0000-000000000002");
+	// Unequal stamps override UUID order; equal stamps use UUID order.
+	struct Case
+	{
+		ReplicaID insertID, deleteID;
+		uint32_t insertStamp;
+		bool insertionWins;
+	};
+	const Case cases[] = {{high, low, 9, false}, {low, high, 11, true}, {low, high, 10, false}, {high, low, 10, true}};
+	for (const auto &[insertID, deleteID, insertStamp, insertionWins] : cases)
+	{
+		for (size_t pos : {1u, 2u, 4u})
+		{
+			SCOPED_TRACE(::testing::Message() << "stamp=" << insertStamp << " insertionWins=" << insertionWins << " pos=" << pos);
+			PlainText<> a;
+			a.insert(0, "abcde");
+			PlainText<> b(a.origin());
+			b.apply(a.diff());
+			Insertion<char> ins(insertID, insertStamp, a.toAnchor(pos), "XY");
+			Deletion del(deleteID, 10, a.toClosedRange(1, 4));
+			ASSERT_TRUE(a.apply(del));
+			ASSERT_TRUE(b.apply(ins));
+			auto da = a.diff(b.frontline());
+			auto db = b.diff(a.frontline());
+			a.apply(db);
+			b.apply(da);
+			PlainText<> replay(a.origin());
+			replay.apply(a.diff());
+			const std::string expected = pos == 2 && !insertionWins ? "ae" : "aXYe";
+			for (auto *doc : {&a, &b, &replay})
+			{
+				EXPECT_EQ(doc->toString(), expected);
+				EXPECT_EQ(doc->size(), expected.size());
+				ASSERT_TRUE(doc->apply(UndoOperation(del.replica, 12, {del.replica, del.stamp})));
+				EXPECT_EQ(doc->toString(), std::string("abcde").insert(pos, "XY"));
+				ASSERT_TRUE(doc->apply(RedoOperation(del.replica, 13, {del.replica, del.stamp})));
+				EXPECT_EQ(doc->toString(), expected);
+			}
+		}
+	}
+}
+
+TEST(DeletionInsertionTest, VisibleNeighborStillCarriesCoveringDeletion)
+{
+	PlainText<> doc;
+	doc.insert(0, "abc");
+	auto gap = doc.toAnchor(1);
+	Deletion del(generateReplicaID(), 10, doc.toClosedRange(0, 3));
+	ASSERT_TRUE(doc.apply(del));
+	ASSERT_TRUE(doc.apply(Insertion<char>(generateReplicaID(), 11, gap, "X")));
+	ASSERT_TRUE(doc.apply(Insertion<char>(generateReplicaID(), 9, gap, "Y")));
+	EXPECT_EQ(doc.toString(), "X");
+	EXPECT_EQ(doc.size(), 1u);
+	ASSERT_TRUE(doc.apply(UndoOperation(del.replica, 12, {del.replica, del.stamp})));
+	EXPECT_EQ(doc.toString(), "aXYbc");
+}
+
+TEST(DeletionInsertionTest, ClosedRightEdgeUncoversOuterDeletion)
+{
+	PlainText<> doc;
+	doc.insert(0, "abcd");
+	auto anchor = doc.toAnchor(2);
+	Deletion outer(generateReplicaID(), 20, doc.toClosedRange(0, 4));
+	Deletion inner(generateReplicaID(), 30, doc.toClosedRange(1, 2));
+	ASSERT_TRUE(doc.apply(outer));
+	ASSERT_TRUE(doc.apply(inner));
+	ASSERT_TRUE(doc.apply(Insertion<char>(generateReplicaID(), 15, anchor, "X")));
+	EXPECT_TRUE(doc.empty());
+	ASSERT_TRUE(doc.apply(UndoOperation(outer.replica, 31, {outer.replica, outer.stamp})));
+	EXPECT_EQ(doc.toString(), "aXcd");
+	ASSERT_TRUE(doc.apply(RedoOperation(outer.replica, 32, {outer.replica, outer.stamp})));
+	EXPECT_EQ(doc.toString(), "");
+}
+
+TEST(DeletionInsertionTest, UndoInsertionHidesOnlyItsOwnSegment)
+{
+	PlainText<> a;
+	a.insert(0, "abc");
+	PlainText<> b(a.origin());
+	b.apply(a.diff());
+	b.insert(1, "X");
+	a.undo();
+	a.apply(b.diff(a.frontline()));
+	b.apply(a.diff(b.frontline()));
+	EXPECT_EQ(a.toString(), "X");
+	EXPECT_EQ(b.toString(), "X");
+	a.redo();
+	b.apply(a.diff(b.frontline()));
+	EXPECT_EQ(a.toString(), "aXbc");
+	EXPECT_EQ(b.toString(), "aXbc");
+}
+
+TEST(DeletionInsertionTest, ObjectsAndParagraphHeadsRespectDeletionOrder)
+{
+	RichText<int, char16_t> doc;
+	doc.insert(0, u"abc");
+	auto first = doc.toAnchor(1);
+	auto second = doc.toAnchor(2);
+	Deletion del(generateReplicaID(), 10, doc.toClosedRange(0, 3));
+	ASSERT_TRUE(doc.apply(del));
+	ASSERT_TRUE(doc.apply(InlineObjectInsert(generateReplicaID(), 8, first, "image")));
+	ASSERT_TRUE(doc.apply(ParagraphHeadInsert(generateReplicaID(), 9, second)));
+	EXPECT_EQ(doc.size(), 0u);
+	ASSERT_TRUE(doc.apply(UndoOperation(del.replica, 11, {del.replica, del.stamp})));
+	EXPECT_EQ(doc.toString(), u"a\ufffcb\nc");
+}
+
 TEST(PlainTextTest, UndoRedoInsertion)
 {
 	PlainText<> text;
