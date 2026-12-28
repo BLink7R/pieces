@@ -713,6 +713,7 @@ protected:
 		std::unordered_set<StoredRangeOp *> unused_ops;
 		std::vector<StoredRangeOp *> ops_covered;
 		auto begin_piece = piece_tree.find(stored_op->left->anchor);
+		StoredAnchor last_closed_end;
 		StoredRangeOp *newest = left_it->old;
 		auto it = left_it;
 		for (++it;; ++it)
@@ -727,11 +728,13 @@ protected:
 			}
 			else
 			{
-				for (;; ++begin_piece)
+				// Tags sharing a closed end still need processing, but share the same last piece.
+				while (last_closed_end != it->anchor)
 				{
+					last_closed_end = StoredAnchor(begin_piece->seg,
+						static_cast<int32_t>(begin_piece->seg_offset + begin_piece->len));
 					updateFunc(&*begin_piece, newest);
-					if (begin_piece->seg == it->anchor.seg && begin_piece->seg_offset + begin_piece->len == it->anchor.offset)
-						break;
+					++begin_piece;
 				}
 			}
 			if (it == right_it)

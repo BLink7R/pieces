@@ -192,6 +192,34 @@ TEST(PlainTextTest, InsertUndoOnEOF)
 	EXPECT_EQ(doc.toString(), "bbb");
 }
 
+TEST(PlainTextTest, UndoRangeVisitsEachPieceOnceAtSharedClosedEnd)
+{
+	struct Probe : TextCRDT<char>
+	{
+		using TextCRDT<char>::undoRangeOp;
+	} doc;
+	ASSERT_TRUE(doc.insert(Insertion<char>(doc.id(), 2, doc.insertAnchor(0), "abcd")));
+	// Both inner deletions end after 'b'. Undoing the outer one restores [a][b][cd].
+	Deletion ab(doc.id(), 3, doc.reversedAnchor(0), doc.anchor(2));
+	Deletion b(doc.id(), 4, doc.reversedAnchor(1), doc.anchor(2));
+	Deletion outer(doc.id(), 5, doc.reversedAnchor(0), doc.anchor(4));
+	ASSERT_TRUE(doc.del(ab));
+	ASSERT_TRUE(doc.del(b));
+	ASSERT_TRUE(doc.del(outer));
+
+	auto *target = doc.begin()->tombStone;
+	ASSERT_NE(target, nullptr);
+	ASSERT_EQ(target->stamp, outer.stamp);
+	using Visit = std::pair<uint32_t, uint32_t>; // segment offset, restored deletion stamp
+	std::vector<Visit> visits;
+	doc.undoRangeOp(target, [&](Piece<char> *piece, StoredRangeOp *newest)
+	{
+		visits.emplace_back(piece->seg_offset, newest ? newest->stamp : 0);
+	});
+	const std::vector<Visit> expected{{0, ab.stamp}, {1, b.stamp}, {2, 0}};
+	EXPECT_EQ(visits, expected);
+}
+
 TEST(PlainTextTest, OldTag)
 {
 	PieceCRDTValidator doc;
