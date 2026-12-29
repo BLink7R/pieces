@@ -760,6 +760,53 @@ TEST(RichTextValueTest, RejectedInsertionPreservesFormatRedoHistory)
 	EXPECT_EQ(doc.explicitStyle(1, 2), 7);
 }
 
+template <typename Text>
+static void checkSpecificUndoRedoHistory()
+{
+	for (bool redo : {false, true})
+	{
+		SCOPED_TRACE(redo);
+		Text doc;
+		Text peer(doc.origin());
+		const auto local = doc.insert(0, "A");
+		const auto remote = peer.insert(0, "B");
+		ASSERT_EQ(local, remote); // Same stamp, different replicas.
+		const OperationID target{peer.replicaID(), static_cast<uint32_t>(remote)};
+		doc.apply(peer.diff());
+		const auto both = doc.toString();
+		if (redo)
+		{
+			peer.undo();
+			doc.apply(peer.diff(doc.frontline()));
+		}
+		const auto before = doc.toString();
+		doc.insert(0, "X");
+		doc.undo();
+		ASSERT_TRUE(doc.canRedo());
+		const OperationID missing{peer.replicaID(), 1};
+		EXPECT_EQ(redo ? doc.redoSpecific(missing) : doc.undoSpecific(missing), 0u);
+		EXPECT_TRUE(doc.canRedo());
+
+		ASSERT_NE(redo ? doc.redoSpecific(target) : doc.undoSpecific(target), 0u);
+		EXPECT_FALSE(doc.canRedo());
+		EXPECT_EQ(doc.toString(), redo ? both : "A");
+		doc.undo();
+		EXPECT_EQ(doc.toString(), before);
+		doc.redo();
+		EXPECT_EQ(doc.toString(), redo ? both : "A");
+	}
+}
+
+TEST(PlainTextTest, SpecificUndoRedoRecordsLocalOperation)
+{
+	checkSpecificUndoRedoHistory<PlainText<>>();
+}
+
+TEST(RichTextTest, SpecificUndoRedoRecordsLocalOperation)
+{
+	checkSpecificUndoRedoHistory<RichText<int>>();
+}
+
 TEST(PlainTextTest, NewEditClearsRedoHistory)
 {
 	for (bool deletion : {false, true})

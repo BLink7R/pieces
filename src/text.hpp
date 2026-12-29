@@ -487,7 +487,8 @@ size_t RichText<Value, CharT>::undoSpecific(OperationID opID)
 	UndoOperation op(doc.id(), doc.stamp(), opID);
 	if (!doc.undo(op))
 		return 0;
-	undo_stack.push(opID.stamp);
+	undo_stack.push(op.stamp);
+	redo_stack = {};
 	return op.stamp;
 }
 
@@ -497,7 +498,8 @@ size_t RichText<Value, CharT>::redoSpecific(OperationID opID)
 	RedoOperation op(doc.id(), doc.stamp(), opID);
 	if (!doc.redo(op))
 		return 0;
-	undo_stack.push(opID.stamp);
+	undo_stack.push(op.stamp);
+	redo_stack = {};
 	return op.stamp;
 }
 
