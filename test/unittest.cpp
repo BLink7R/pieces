@@ -132,6 +132,23 @@ TEST(DeletionInsertionTest, ObjectsAndParagraphHeadsRespectDeletionOrder)
 	EXPECT_EQ(doc.toString(), u"a\ufffcb\nc");
 }
 
+TEST(PlainTextTest, ConcurrentPrependKeepsLeftSubtreeTogether)
+{
+	PlainText<> a;
+	PlainText<> b(a.origin());
+	// At equal stamps the larger replica ID goes first for reversed anchors.
+	auto &first = a.replicaID() < b.replicaID() ? b : a;
+	auto &second = a.replicaID() < b.replicaID() ? a : b;
+	second.insert(0, "AB");
+	second.insert(0, "x");
+	second.insert(0, "y");
+	first.insert(0, "B");
+	second.apply(first.diff(second.frontline()));
+	first.apply(second.diff(first.frontline()));
+	EXPECT_EQ(first.toString(), "ByxAB");
+	EXPECT_EQ(second.toString(), "ByxAB");
+}
+
 TEST(PlainTextTest, UndoRedoInsertion)
 {
 	PlainText<> text;

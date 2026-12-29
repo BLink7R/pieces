@@ -398,7 +398,7 @@ public:
 		assert(piece_it != this->end());
 		int32_t offset = static_cast<int32_t>(anchor.segOffset() - piece_it->seg_offset);
 		auto conflict_it = parent->insertContent(segment);
-		// handle insertion ambiguity
+		// Handle insertion ambiguity. Find another insertions at the same anchor, and check subtree
 		if (offset == 0)
 		{ // for reversed anchor
 			Piece<CharT> *piece = &*piece_it;
@@ -409,7 +409,7 @@ public:
 				{
 					for (; !after->child.empty(); after = after->child[0])
 					{
-						if (after->child[0]->anchor.offset != 0)
+						if (after->child[0]->anchor.segOffset() != 0)
 							break;
 					}
 					piece = firstPiece<CharT>(after);
@@ -427,7 +427,7 @@ public:
 				{
 					for (; !before->child.empty(); before = before->child.back())
 					{
-						if (before->child.back()->anchor.offset != before->size)
+						if (before->child.back()->anchor.segOffset() != before->size)
 							break;
 					}
 					piece = lastPiece<CharT>(before);
