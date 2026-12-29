@@ -222,6 +222,7 @@ struct RangeTag
 	StoredAnchor anchor;
 	StoredRangeOp *cur{nullptr};
 	StatedPtr<StoredRangeOp> old{}; // bad status for unused, nullptr for initial status
+	StoredRangeOp *winner{nullptr}; // style op effective immediately after this tag
 
 	RangeTag(bool is_left, const StoredAnchor &anchor, StoredRangeOp *cur)
 		: is_left(is_left), anchor(anchor), cur(cur) {}

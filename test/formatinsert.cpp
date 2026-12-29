@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <array>
 #include "text.hpp"
 
 TEST(FormatInsertionTest, InteriorSharesFormatsAndClearHistory)
@@ -351,4 +353,221 @@ TEST(FormatInsertionTest, DeletionRequiresClosedBoundaries)
 	EXPECT_EQ(doc.toString(), "aLbcRd");
 	doc.redoSpecific({replica, 10});
 	EXPECT_EQ(doc.toString(), "aLRd");
+}
+
+namespace
+{
+struct FormatProbe : RichTextCRDT<int>
+{
+	using Base = RichTextCRDT<int>;
+	using Base::Base;
+	using Base::formatTrees;
+
+	size_t pieceCount() const
+	{
+		size_t count = 0;
+		for (auto it = begin(), last = end(); it != last; ++it)
+			++count;
+		return count;
+	}
+
+	bool paint(StyleKey key, size_t begin, size_t end, std::optional<int> value)
+	{
+		return format(Formatting<int>(id(), stamp(), key,
+			FormatRange(reversedAnchor(begin), reversedAnchor(end)), value));
+	}
+
+	struct Winner
+	{
+		bool is_left;
+		uint32_t cur;
+		uint32_t winner;
+		TagStatus status;
+		bool operator==(const Winner &other) const
+		{
+			return is_left == other.is_left && cur == other.cur &&
+				   winner == other.winner && status == other.status;
+		}
+	};
+
+	std::vector<Winner> winners(StyleKey key) const
+	{
+		std::vector<Winner> result;
+		auto found = formatTrees().find(key);
+		if (found == formatTrees().end())
+			return result;
+		for (auto it = found->second->begin(), last = found->second->end(); it != last; ++it)
+			result.push_back({it->is_left, it->cur->stamp, it->winner ? it->winner->stamp : 0, it->status});
+		return result;
+	}
+};
+}
+
+TEST(FormatInsertionTest, FormattingDoesNotSplitPieces)
+{
+	FormatProbe doc;
+	ASSERT_TRUE(doc.insert(Insertion<char>(doc.id(), doc.stamp(), doc.insertAnchor(0), "abcdef")));
+	const auto pieces = doc.pieceCount();
+	ASSERT_TRUE(doc.paint(1, 1, 5, 7));
+	ASSERT_TRUE(doc.paint(1, 2, 4, 8));
+	EXPECT_EQ(doc.pieceCount(), pieces);
+	EXPECT_EQ(doc.explicitStyle(1, 1), 7);
+	EXPECT_EQ(doc.explicitStyle(1, 2), 8);
+	ASSERT_TRUE(doc.paint(1, 2, 4, std::nullopt));
+	EXPECT_EQ(doc.pieceCount(), pieces);
+	EXPECT_FALSE(doc.explicitStyle(1, 2));
+	EXPECT_EQ(doc.explicitStyle(1, 1), 7);
+}
+
+TEST(FormatInsertionTest, WinnerTracksCoincidentEndpointsAcrossUndo)
+{
+	FormatProbe doc;
+	ASSERT_TRUE(doc.insert(Insertion<char>(doc.id(), doc.stamp(), doc.insertAnchor(0), "abcde")));
+	ASSERT_TRUE(doc.paint(1, 0, 5, 1)); // stamp 3
+	ASSERT_TRUE(doc.paint(1, 1, 4, 2)); // stamp 4
+	ASSERT_TRUE(doc.paint(1, 1, 4, 3)); // stamp 5
+	using W = FormatProbe::Winner;
+	const auto active = TagStatus::Active;
+	const auto undone = TagStatus::Undone;
+	const std::vector<W> activeWinners{
+		{true, 3, 3, active}, {true, 5, 5, active}, {true, 4, 5, active},
+		{false, 4, 5, active}, {false, 5, 3, active}, {false, 3, 0, active}};
+	EXPECT_EQ(doc.winners(1), activeWinners);
+
+	ASSERT_TRUE(doc.undo(UndoOperation(doc.id(), doc.stamp(), {doc.id(), 5})));
+	EXPECT_EQ(doc.winners(1), (std::vector<W>{
+		{true, 3, 3, active}, {true, 5, 3, undone}, {true, 4, 4, active},
+		{false, 4, 3, active}, {false, 5, 3, undone}, {false, 3, 0, active}}));
+	EXPECT_EQ(doc.explicitStyle(1, 0), 1);
+	EXPECT_EQ(doc.explicitStyle(1, 1), 2);
+	EXPECT_EQ(doc.explicitStyle(1, 3), 2);
+	EXPECT_EQ(doc.explicitStyle(1, 4), 1);
+
+	ASSERT_TRUE(doc.redo(RedoOperation(doc.id(), doc.stamp(), {doc.id(), 5})));
+	EXPECT_EQ(doc.winners(1), activeWinners);
+	EXPECT_EQ(doc.explicitStyle(1, 1), 3);
+	EXPECT_EQ(doc.explicitStyle(1, 3), 3);
+	EXPECT_EQ(doc.explicitStyle(1, 0), 1);
+	EXPECT_EQ(doc.explicitStyle(1, 4), 1);
+}
+
+TEST(FormatInsertionTest, EqualStampWinnersSpanMultipleLeaves)
+{
+	FormatProbe doc;
+	ASSERT_TRUE(doc.insert(Insertion<char>(doc.id(), doc.stamp(), doc.insertAnchor(0), "abcd")));
+	const auto pieces = doc.pieceCount();
+	const FormatRange range(doc.reversedAnchor(1), doc.reversedAnchor(3));
+	// Each group of 16 coincident events exceeds the seven slots in a leaf.
+	constexpr int count = 16;
+	std::array<ReplicaID, count> authors;
+	std::generate(authors.begin(), authors.end(), generateReplicaID);
+	std::sort(authors.begin(), authors.end());
+	for (int i = count - 1; i >= 0; --i)
+	{
+		auto value = i % 2 ? std::optional<int>{} : std::optional<int>{7};
+		ASSERT_TRUE(doc.format(Formatting<int>(authors[i], 3, 0, range, value)));
+	}
+
+	// Only authors [0, top] are enabled. Check identities, not just equal values or clears.
+	auto check = [&](int top)
+	{
+		SCOPED_TRACE(top);
+		const auto &tree = *doc.formatTrees().at(0);
+		ASSERT_EQ(tree.size(), 2 * count);
+		int event = 0;
+		for (const auto &tag : tree)
+		{
+			const bool left = event < count;
+			const int author = left ? count - 1 - event : event - count;
+			EXPECT_EQ(tag.is_left, left);
+			EXPECT_EQ(tag.cur->replica->id, authors[author]);
+			// Left events run newest first; right events run oldest first.
+			if (left ? author <= top : author < top)
+			{
+				ASSERT_NE(tag.winner, nullptr);
+				EXPECT_EQ(tag.winner->replica->id, authors[top]);
+			}
+			else
+				EXPECT_EQ(tag.winner, nullptr);
+			++event;
+		}
+		EXPECT_EQ(doc.explicitStyle(0, 1), top >= 0 && top % 2 == 0 ? std::optional<int>{7} : std::nullopt);
+		EXPECT_FALSE(doc.explicitStyle(0, 3));
+		EXPECT_EQ(doc.pieceCount(), pieces);
+	};
+	check(count - 1);
+	for (int i = count - 1; i >= 0; --i)
+	{
+		ASSERT_TRUE(doc.undo(UndoOperation(doc.id(), doc.stamp(), {authors[i], 3})));
+		check(i - 1);
+	}
+	for (int i = 0; i < count; ++i)
+	{
+		ASSERT_TRUE(doc.redo(RedoOperation(doc.id(), doc.stamp(), {authors[i], 3})));
+		check(i);
+	}
+}
+
+TEST(FormatInsertionTest, HiddenGapInsertAndFormatConvergeAcrossCausalOrders)
+{
+	RichText<int> source;
+	source.insert(0, "abcd");
+	const auto initial = source.diff();
+	Deletion hide(generateReplicaID(), 3, source.toClosedRange(1, 2));
+	Formatting<int> color(generateReplicaID(), 3, 0, source.toOpenedRange(1, 2), 7);
+	ASSERT_TRUE(source.apply(hide));
+	// X goes after hidden b, before the event that ends its style at c.
+	Insertion<char> insert(generateReplicaID(), 4, source.toAnchor(1), "X");
+	UndoOperation restore(generateReplicaID(), 4, {hide.replica, hide.stamp});
+	const std::array<const Operation *, 4> ops{&hide, &color, &insert, &restore};
+	std::array<int, 4> order{0, 1, 2, 3};
+	int schedules = 0;
+	do
+	{
+		// Both insert and restore depend on hide, while color is independent.
+		if (order[0] != 0 && !(order[0] == 1 && order[1] == 0))
+			continue;
+		SCOPED_TRACE(::testing::PrintToString(order));
+		RichText<int> doc(source.origin());
+		doc.apply(initial);
+		for (int i : order)
+			ASSERT_TRUE(doc.apply(*ops[i]));
+		ASSERT_EQ(doc.toString(), "abXcd");
+		EXPECT_FALSE(doc.explicitStyle(0, 0));
+		EXPECT_EQ(doc.explicitStyle(0, 1), 7);
+		EXPECT_EQ(doc.explicitStyle(0, 2), 7);
+		EXPECT_FALSE(doc.explicitStyle(0, 3));
+		++schedules;
+	} while (std::next_permutation(order.begin(), order.end()));
+	EXPECT_EQ(schedules, 8);
+}
+
+TEST(FormatInsertionTest, HiddenTextStillMapsVisibleOffsetsToHistoryStyles)
+{
+	RichText<int> doc;
+	doc.insert(0, "abcd");
+	doc.format(1, 1, 3, 9); // b and c
+	doc.del(1, 2);          // hide b only
+	ASSERT_EQ(doc.toString(), "acd");
+	EXPECT_FALSE(doc.explicitStyle(1, 0));
+	EXPECT_EQ(doc.explicitStyle(1, 1), 9); // c
+	EXPECT_FALSE(doc.explicitStyle(1, 2)); // d
+	doc.undo(); // restore b
+	EXPECT_EQ(doc.toString(), "abcd");
+	EXPECT_EQ(doc.explicitStyle(1, 1), 9);
+	EXPECT_EQ(doc.explicitStyle(1, 2), 9);
+}
+
+TEST(FormatInsertionTest, MissingTreeAndEndPositionsAreSafe)
+{
+	FormatProbe doc;
+	EXPECT_FALSE(doc.explicitStyle(1, 0));
+	ASSERT_TRUE(doc.insert(Insertion<char>(doc.id(), doc.stamp(), doc.insertAnchor(0), "abc")));
+	EXPECT_FALSE(doc.explicitStyle(1, 3));
+	EXPECT_FALSE(doc.explicitStyle(42, 0));
+	ASSERT_TRUE(doc.paint(1, 1, 3, 7));
+	EXPECT_FALSE(doc.explicitStyle(1, 0));
+	EXPECT_EQ(doc.explicitStyle(1, 1), 7);
+	EXPECT_EQ(doc.explicitStyle(1, 2), 7);
+	EXPECT_FALSE(doc.explicitStyle(1, 3));
 }

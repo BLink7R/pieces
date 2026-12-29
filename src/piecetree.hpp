@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "crdt.hpp"
-#include "format.hpp"
 #include "gb+tree.hpp"
 #include "storedop.hpp"
 
@@ -134,7 +133,6 @@ struct Piece
 	uint32_t len{0};
 	uint32_t seg_offset{0}; // 0 to seg->size, offset within the segment, not the piece
 	StoredRangeOp *tombStone{nullptr}; // newest covering deletion, even if the insertion is newer
-	Formats styles;
 
 	Piece() = default;
 	Piece(StoredContent *seg)
@@ -159,10 +157,6 @@ struct Piece
 
 	void inheritFromLeft(const Piece &left)
 	{
-		// Opened style ranges follow the character on the right, so the new
-		// piece shares the left neighbor's entire COW table (empty for plain text).
-		styles = left.styles;
-
 		// Closed right anchors stay with the last character on the left.
 		// At such a boundary an older deletion may still span the gap.
 		tombStone = left.tombStone;

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <map>
 #include <tuple>
+#include <type_traits>
 #include <unordered_set>
 
 #include "piecetree.hpp"
@@ -503,51 +505,34 @@ protected:
 		target->undoredo = op;
 	}
 
+	// A winner sharing this endpoint does not cross it. Use its fallback
+	// on the same side; leave Bad for the tag scan if the candidate is newer.
+	static void seedOld(RangeTag *tag, StoredRangeOp *winner)
+	{
+		if (winner)
+		{
+			const auto *side = tag->is_left ? winner->left : winner->right;
+			if (side->anchor == tag->anchor)
+			{
+				assert(side->status == TagStatus::Active && side->old.isGood());
+				winner = side->old;
+			}
+		}
+		if (!winner || *winner < *tag->cur)
+			tag->old = winner;
+		else
+			tag->old.setBad();
+	}
+
 	void redoDel(StoredDeletion *target)
 	{
 		assert(target->left->status == TagStatus::Undone && target->right->status == TagStatus::Undone);
 		auto left_piece = piece_tree.find(target->left->anchor);
 		auto right_piece = piece_tree.find(target->right->anchor);
 
-		// Update tag->old for left and right boundary pieces by checking first and last pieces
-		// inside the deletion. We do not check pieces outside the deletion range because it
-		// needs to process the right closed anchor case.
-		{
-			auto piece_before = left_piece;
-			target->left->old.setBad();
-			auto op = piece_before->tombStone;
-			assert(op == nullptr || op->right->old.isGood());
-			if (op == nullptr)
-				target->left->old = nullptr;
-			else if (op->left->anchor != target->left->anchor)
-			{
-				if (*op < *target)
-					target->left->old = op;
-			}
-			else if (op->left->old == nullptr || *op->left->old < *target)
-			{
-				assert(op->left->status == TagStatus::Active && "tombStone should be Active");
-				target->left->old = op->left->old;
-			}
-		}
-		{
-			auto piece_after = right_piece;
-			target->right->old.setBad();
-			auto op = piece_after->tombStone;
-			assert(op == nullptr || op->left->old.isGood());
-			if (op == nullptr)
-				target->right->old = nullptr;
-			else if (op->right->anchor != target->right->anchor)
-			{
-				if (*op < *target)
-					target->right->old = op;
-			}
-			else if (op->right->old == nullptr || *op->right->old < *target)
-			{
-				assert(op->right->status == TagStatus::Active && "tombStone should be Active");
-				target->right->old = op->right->old;
-			}
-		}
+		// A deletion's closed end belongs to the last piece inside the range.
+		seedOld(target->left, left_piece->tombStone);
+		seedOld(target->right, right_piece->tombStone);
 
 		redoRangeOp(target, [](Piece<CharT> *piece, StoredRangeOp *op)
 		{
@@ -609,20 +594,20 @@ protected:
 	template <typename UpdateFunc>
 	void redoRangeOp(StoredRangeOp *stored_op, const UpdateFunc &updateFunc)
 	{
-		auto left_it = typename RangeTree<4>::Iterator(stored_op->left);
-		auto right_it = typename RangeTree<4>::Iterator(stored_op->right);
-
+		assert(stored_op->type() == OperationType::Delete);
 		auto begin_piece = piece_tree.find(stored_op->left->anchor);
 		auto end_piece = piece_tree.find(stored_op->right->anchor);
 		if (!stored_op->right->anchor.isReversed())
-		{ // for right closed anchor
-			++end_piece;
-		}
+			++end_piece; // include the closed end
 		for (; begin_piece != end_piece; ++begin_piece)
-		{
 			updateFunc(&*begin_piece, stored_op);
-		}
+		redoTags(stored_op);
+	}
 
+	static void redoTags(StoredRangeOp *stored_op)
+	{
+		auto left_it = RangeTree<4>::Iterator(stored_op->left);
+		auto right_it = RangeTree<4>::Iterator(stored_op->right);
 		bool has_across = false;
 		auto first_across = left_it;
 		auto last_across = right_it;
@@ -708,6 +693,34 @@ protected:
 	template <typename UpdateFunc>
 	std::vector<StoredRangeOp *> undoRangeOp(StoredRangeOp *stored_op, const UpdateFunc &updateFunc)
 	{
+		assert(stored_op->type() == OperationType::Delete);
+		auto begin_piece = piece_tree.find(stored_op->left->anchor);
+		StoredAnchor last_closed_end;
+		return undoTags(stored_op, [&](const StoredAnchor &anchor, StoredRangeOp *newest)
+		{
+			if (anchor.isReversed())
+			{
+				for (; begin_piece->seg != anchor.seg || begin_piece->seg_offset != anchor.segOffset(); ++begin_piece)
+					updateFunc(&*begin_piece, newest);
+			}
+			else
+			{
+				// Tags sharing a closed end still need processing, but share the same last piece.
+				while (last_closed_end != anchor)
+				{
+					last_closed_end = StoredAnchor(begin_piece->seg,
+						static_cast<int32_t>(begin_piece->seg_offset + begin_piece->len));
+					updateFunc(&*begin_piece, newest);
+					++begin_piece;
+				}
+			}
+		});
+	}
+
+	// Only deletion undo needs to visit the pieces between successive events.
+	template <typename Visit = std::nullptr_t>
+	static std::vector<StoredRangeOp *> undoTags(StoredRangeOp *stored_op, const Visit &visit = nullptr)
+	{
 		auto left_it = RangeTree<4>::Iterator(stored_op->left);
 		auto right_it = RangeTree<4>::Iterator(stored_op->right);
 
@@ -722,31 +735,12 @@ protected:
 		// unused range ops must be fully covered by another op, so we only need to check ops fully covered by this op
 		std::unordered_set<StoredRangeOp *> unused_ops;
 		std::vector<StoredRangeOp *> ops_covered;
-		auto begin_piece = piece_tree.find(stored_op->left->anchor);
-		StoredAnchor last_closed_end;
 		StoredRangeOp *newest = left_it->old;
 		auto it = left_it;
 		for (++it;; ++it)
 		{
-			// update piece tree
-			if (it->anchor.isReversed())
-			{
-				for (; begin_piece->seg != it->anchor.seg || begin_piece->seg_offset != it->anchor.segOffset(); ++begin_piece)
-				{
-					updateFunc(&*begin_piece, newest);
-				}
-			}
-			else
-			{
-				// Tags sharing a closed end still need processing, but share the same last piece.
-				while (last_closed_end != it->anchor)
-				{
-					last_closed_end = StoredAnchor(begin_piece->seg,
-						static_cast<int32_t>(begin_piece->seg_offset + begin_piece->len));
-					updateFunc(&*begin_piece, newest);
-					++begin_piece;
-				}
-			}
+			if constexpr (!std::is_same_v<Visit, std::nullptr_t>)
+				visit(it->anchor, newest);
 			if (it == right_it)
 				break;
 			// update tags

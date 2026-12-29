@@ -2,6 +2,7 @@
 
 #include "textcrdt.hpp"
 
+#include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
 
@@ -15,123 +16,49 @@ private:
 	static_assert(std::is_copy_constructible_v<Value>, "Style values must be copy constructible");
 	std::unordered_map<StyleKey, std::unique_ptr<RangeTree<4>>> styles;
 
-	void redoFormat(StoredRangeOp *target)
+	static void refreshFormatRange(const RangeTree<4> &tree, StoredRangeOp *target)
 	{
-		assert(target->left->status == TagStatus::Undone && target->right->status == TagStatus::Undone);
-		int style_key = target->styleType();
-		auto left_piece = Base::piece_tree.find(target->left->anchor);
-		auto right_piece = Base::piece_tree.find(target->right->anchor);
-		--right_piece;
-
-		// Update tag->old for left and right boundary pieces by checking first and last pieces
-		// inside the deletion. We do not check pieces outside the deletion range because it
-		// needs to process the right closed anchor case.
+		auto it = RangeTree<4>::Iterator(target->left);
+		StoredRangeOp *winner = tree.winnerBefore(it);
+		for (;; ++it)
 		{
-			auto piece_before = left_piece;
-			target->left->old.setBad();
-			auto op = piece_before->styles[style_key];
-			assert(op == nullptr || op->right->old.isGood());
-			if (op == nullptr)
-				target->left->old = nullptr;
-			else if (op->left->anchor != target->left->anchor)
+			if (it->status == TagStatus::Active)
 			{
-				if (*op < *target)
-					target->left->old = op;
+				if (it->is_left)
+				{
+					if (winner == nullptr || *winner < *it->cur)
+						winner = it->cur;
+				}
+				else if (winner == it->cur)
+				{
+					assert(it->old.isGood());
+					if (!it->old.isGood())
+						throw std::logic_error("style tag is missing its fallback operation");
+					winner = it->old;
+				}
 			}
-			else if (op->left->old == nullptr || *op->left->old < *target)
-			{
-				assert(op->left->status == TagStatus::Active && "style should be Active");
-				target->left->old = op->left->old;
-			}
-		}
-		{
-			auto piece_after = right_piece;
-			target->right->old.setBad();
-			auto op = piece_after->styles[style_key];
-			assert(op == nullptr || op->left->old.isGood());
-			if (op == nullptr)
-				target->right->old = nullptr;
-			else if (op->right->anchor != target->right->anchor)
-			{
-				if (*op < *target)
-					target->right->old = op;
-			}
-			else if (op->right->old == nullptr || *op->right->old < *target)
-			{
-				assert(op->right->status == TagStatus::Active && "style should be Active");
-				target->right->old = op->right->old;
-			}
-		}
-
-		std::multimap<void *, Piece<CharT> *> cache;
-		Base::redoRangeOp(target, [style_key, &cache](Piece<CharT> *piece, StoredRangeOp *op)
-		{
-			if (piece->styles[style_key] == nullptr || *piece->styles[style_key] < *op)
-				cache.insert({piece->styles.raw(), piece});
-		});
-		for (auto it = cache.begin(); it != cache.end();)
-		{
-			auto range = cache.equal_range(it->first);
-			Piece<CharT> *first_piece = range.first->second;
-			Formats new_formats = first_piece->styles;
-			new_formats.set(style_key, target);
-			for (auto jt = range.first; jt != range.second; ++jt)
-			{
-				jt->second->styles = new_formats;
-			}
-			it = range.second;
+			it->winner = winner;
+			if (&*it == target->right)
+				break;
 		}
 	}
 
-	void undoFormat(StoredRangeOp *target)
+	void redoFormat(const RangeTree<4> &tree, StoredRangeOp *target, size_t left_offset, size_t right_offset)
 	{
-		int style_key = target->styleType();
-
-		std::multimap<std::pair<void *, StoredRangeOp *>, Piece<CharT> *> cache;
-		auto ops_covered = Base::undoRangeOp(target, [target, style_key, &cache](Piece<CharT> *piece, StoredRangeOp *newest)
-		{
-			if (piece->styles[style_key] == target)
-				cache.insert({{piece->styles.raw(), newest}, piece});
-		});
-		for (auto it = cache.begin(); it != cache.end();)
-		{
-			auto range = cache.equal_range(it->first);
-			StoredRangeOp *newest_op = it->first.second;
-			Piece<CharT> *first_piece = range.first->second;
-			Formats new_formats = first_piece->styles;
-			new_formats.set(style_key, newest_op);
-			for (auto jt = range.first; jt != range.second; ++jt)
-			{
-				Piece<CharT> *piece = jt->second;
-				piece->styles = new_formats;
-			}
-			it = range.second;
-		}
-
-		for (auto op : ops_covered)
-		{
-			std::multimap<void *, Piece<CharT> *> cache;
-			Base::redoRangeOp(op, [style_key, &cache](Piece<CharT> *piece, StoredRangeOp *op)
-			{
-				if (piece->styles[style_key] == nullptr || *piece->styles[style_key] < *op)
-					cache.insert({piece->styles.raw(), piece});
-			});
-			for (auto it = cache.begin(); it != cache.end();)
-			{
-				auto range = cache.equal_range(it->first);
-				Piece<CharT> *first_piece = range.first->second;
-				Formats new_formats = first_piece->styles;
-				new_formats.set(style_key, op);
-				for (auto jt = range.first; jt != range.second; ++jt)
-				{
-					jt->second->styles = new_formats;
-				}
-				it = range.second;
-			}
-		}
+		assert(target->left->status == TagStatus::Undone && target->right->status == TagStatus::Undone);
+		// Read the inside of each boundary while the target is still inactive.
+		Base::seedOld(target->left, tree.winnerAt(left_offset, Base::piece_tree, true));
+		Base::seedOld(target->right, tree.winnerAt(right_offset, Base::piece_tree, false));
+		Base::redoTags(target);
+		refreshFormatRange(tree, target);
 	}
 
 protected:
+	const std::unordered_map<StyleKey, std::unique_ptr<RangeTree<4>>> &formatTrees() const
+	{
+		return styles;
+	}
+
 	bool applyFormatOp(const Operation &op) override
 	{
 		const auto *format_op = dynamic_cast<const Formatting<Value> *>(&op);
@@ -147,12 +74,16 @@ protected:
 
 	void redoRangeFormat(StoredRangeOp *op) override
 	{
-		redoFormat(op);
+		// Text edits since undo may have moved both anchors.
+		redoFormat(*styles.at(op->styleType()), op, Base::piece_tree.historyOffset(op->left->anchor),
+				   Base::piece_tree.historyOffset(op->right->anchor));
 	}
 
 	void undoRangeFormat(StoredRangeOp *op) override
 	{
-		undoFormat(op);
+		for (auto *covered : Base::undoTags(op))
+			Base::redoTags(covered);
+		refreshFormatRange(*styles.at(op->styleType()), op);
 	}
 
 	bool applyObjectInsertOp(const Operation &op) override
@@ -192,9 +123,18 @@ public:
 		return Base::template insertContent<StoredInlineObject<CharT>>(op.replica, op.stamp, op.anchor, op.id);
 	}
 
-	std::optional<Value> explicitStyle(typename Base::Iterator it, StyleKey key) const
+	std::optional<Value> explicitStyle(StyleKey key, size_t offset) const
 	{
-		StoredRangeOp *op = it->styles[key];
+		if (offset >= Base::size())
+			return std::nullopt;
+		auto tree_it = styles.find(key);
+		if (tree_it == styles.end() || !tree_it->second)
+			return std::nullopt;
+		auto piece_it = Base::piece_tree.upper_bound(offset);
+		if (piece_it.isNull())
+			return std::nullopt;
+		size_t history_offset = piece_it.position().total + (offset - piece_it.position().visible);
+		StoredRangeOp *op = tree_it->second->winnerAt(history_offset, Base::piece_tree, true);
 		if (op == nullptr)
 			return std::nullopt;
 		return static_cast<const StoredFormat<Value> *>(op)->value;
@@ -208,7 +148,9 @@ public:
 		auto end = Base::toStored(op.range.end);
 		if (begin.seg == nullptr || end.seg == nullptr)
 			return false;
-		if (Base::piece_tree.historyOffset(begin) >= Base::piece_tree.historyOffset(end))
+		const auto left_offset = Base::piece_tree.historyOffset(begin);
+		const auto right_offset = Base::piece_tree.historyOffset(end);
+		if (left_offset >= right_offset)
 			return false; // empty or reversed range
 
 		auto *stored_op = Base::template storeOp<StoredFormat<Value>>(op.replica, op.stamp, op.key, op.value);
@@ -218,12 +160,15 @@ public:
 		auto &tree = styles[op.key];
 		if (!tree)
 			tree = std::make_unique<RangeTree<4>>();
-		auto [left_it, right_it] = tree->apply(
-			RangeTag(true, begin, stored_op), RangeTag(false, end, stored_op), Base::piece_tree);
+		auto [left_it, right_it] = tree->applyFormat(
+			RangeTag(true, begin, stored_op), RangeTag(false, end, stored_op), Base::piece_tree,
+			left_offset, right_offset);
 		stored_op->left = &*left_it;
 		stored_op->right = &*right_it;
+		left_it->winner = tree->winnerBefore(left_it);
+		right_it->winner = tree->winnerBefore(right_it);
 
-		redoFormat(stored_op);
+		redoFormat(*tree, stored_op, left_offset, right_offset);
 		return true;
 	}
 };

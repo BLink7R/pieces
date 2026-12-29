@@ -327,9 +327,7 @@ size_t RichText<Value, CharT>::clearStyle(StyleKey key, const FormatRange &range
 template <typename Value, typename CharT>
 std::optional<Value> RichText<Value, CharT>::explicitStyle(StyleKey key, size_t offset) const
 {
-	if (offset >= size())
-		return std::nullopt;
-	return doc.explicitStyle(doc.find(offset), key);
+	return doc.explicitStyle(key, offset);
 }
 
 template <typename Value, typename CharT>

@@ -68,6 +68,7 @@ void operator delete(void *p, size_t, std::align_val_t) noexcept { allocation_me
 void operator delete[](void *p, size_t, std::align_val_t) noexcept { allocation_meter::release(p); }
 #endif
 
+#include "format.hpp"
 #include "richtextcrdt.hpp"
 
 namespace
@@ -158,14 +159,12 @@ void setup(Fixture &f, const std::string &scenario, size_t pieces, size_t keys, 
         return;
     }
     f.doc = std::make_unique<BenchDoc>();
-    // Separate insertion segments keep the document fragmented while all pieces
-    // initially share the exact same formatting table.
+    // Separate insertion segments keep the document fragmented under uniform styles.
     for (size_t i = 0; i < pieces; ++i) f.doc->append('x');
     for (size_t k = 0; k < keys; ++k) f.doc->set(static_cast<int>(k), 0, pieces, 1);
     if (scenario == "document_diverse")
     {
-        // Same displayed value, different winning operations: these tables
-        // cannot be merged by comparing values. Keep key 1 distinct when editing 0.
+        // Same displayed value, distinct winning operations for key 1 while editing key 0.
         for (size_t i = 0; i < pieces; ++i) f.doc->set(1, i, i + 1, 1);
     }
     f.history.reserve(operations);
@@ -221,10 +220,19 @@ uint64_t validate(const Fixture &f, const std::string &scenario, size_t pieces, 
     else
     {
         require(f.doc->size() == pieces);
-        for (auto it = f.doc->begin(); it != f.doc->end(); ++it)
-            checksum += it->styles.size();
         if (scenario != "document_overlap_undo_redo")
-            require(f.doc->explicitStyle(f.doc->find(pieces / 2), 0) == static_cast<int>(operations + 1));
+        {
+            for (size_t offset = 0; offset < pieces; ++offset)
+            {
+                require(f.doc->explicitStyle(0, offset) == static_cast<int>(operations + 1));
+                checksum += static_cast<uint64_t>(operations + 2);
+                if (keys > 1)
+                {
+                    require(f.doc->explicitStyle(1, offset) == 1);
+                    checksum += 2;
+                }
+            }
+        }
         else
         {
             // Independently replay the final set/clear values after all redos.
@@ -241,7 +249,7 @@ uint64_t validate(const Fixture &f, const std::string &scenario, size_t pieces, 
             for (size_t offset = 0; offset < pieces; ++offset)
                 for (size_t key = 0; key < keys; ++key)
                 {
-                    auto value = f.doc->explicitStyle(f.doc->find(offset), static_cast<int>(key));
+                    auto value = f.doc->explicitStyle(static_cast<int>(key), offset);
                     require(value == expected[key * pieces + offset]);
                     checksum += value ? static_cast<uint64_t>(*value + 1) : 0;
                 }

@@ -13,3 +13,7 @@ Current CRDT implementations for text editing often share a common shortcoming, 
 The project is in an early state. A CodeMirror demo is available in `examples/pieces-codemirror`.
 
 See [format values and API migration](format-values.md) for integer style keys, document-level value types, clearing styles, and synchronization.
+
+The [product architecture and roadmap](product-plan.md) (in Chinese) describes the proposed C++ core, cross-language SDKs, persistence, and synchronization protocol.
+
+The [RangeTree formatting design](rangetree-formats.md) (in Chinese) explains how to cache the winning operation at each endpoint instead of storing styles on every piece.

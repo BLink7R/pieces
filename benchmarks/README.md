@@ -1,6 +1,7 @@
 # COW and range-format benchmarks
 
-These standalone benchmarks establish a baseline before changing `Formats`.
+The `formats_*` microbenchmarks exercise the legacy `Formats` table in isolation.
+The `document_*` workloads use the current RangeTree-based rich-text implementation.
 They are opt-in and are not registered as timing-sensitive CTest tests.
 
 ## Build and run
@@ -39,8 +40,8 @@ are asserted.
 | `formats_unique_update` | Replace one key in each independently allocated table. |
 | `formats_same_update` | Set the exact same operation pointer again. |
 | `formats_missing_remove` | Remove a key which does not exist. |
-| `document_shared` | Repeatedly format the entire fragmented document; pieces initially share one table. |
-| `document_diverse` | Same edits with a distinct unrelated winning operation per piece, preventing table sharing. Requires at least two keys. |
+| `document_shared` | Repeatedly format the entire fragmented document, starting with uniform styles. |
+| `document_diverse` | Same edits with a distinct unrelated winning operation per piece. Requires at least two keys. |
 | `document_overlap_undo_redo` | Deterministic overlapping ranges and clears, followed by undo in reverse order and redo in original order. |
 
 `--pieces` is the table-handle count for microbenchmarks and initial one-character

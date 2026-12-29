@@ -2,6 +2,7 @@
 #include "../wasm/richtext.hpp"
 #include <variant>
 
+#include "format.hpp"
 #include "simpletext.hpp"
 #include "text.hpp"
 
