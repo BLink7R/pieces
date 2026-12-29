@@ -366,12 +366,12 @@ public:
 	{
 		if (!op.range.begin.isReversed() || op.range.end.isReversed() || op.range.end.isNull())
 			return false; // deletions require closed boundaries
-		if (op.range.begin == op.range.end)
-			return false; // no-op
 		auto begin = toStored(op.range.begin);
 		auto end = toStored(op.range.end);
 		if (begin.seg == nullptr || end.seg == nullptr)
 			return false; // invalid anchor
+		if (piece_tree.historyOffset(begin) >= piece_tree.historyOffset(end))
+			return false; // empty or reversed range
 
 		auto *stored_op = storeOp<StoredDeletion>(op.replica, op.stamp);
 		if (!stored_op)

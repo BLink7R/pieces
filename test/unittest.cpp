@@ -22,6 +22,37 @@ TEST(PlainTextTest, DeleteRange)
 	EXPECT_EQ(text.toString(), "abef");
 }
 
+TEST(PlainTextTest, RejectsEmptyAndReversedDeletionsWithoutChangingHistory)
+{
+	PlainText<> doc;
+	doc.insert(0, "abc");
+	const auto before = doc.frontline();
+	EXPECT_EQ(doc.del(1, 1), 0u);
+	EXPECT_EQ(doc.del(2, 1), 0u);
+	EXPECT_EQ(doc.del(3, 3), 0u);
+	EXPECT_EQ(doc.toString(), "abc");
+	EXPECT_TRUE(doc.diff(before).empty());
+	doc.undo();
+	EXPECT_TRUE(doc.empty());
+}
+
+TEST(RichTextTest, ValidatesRemoteDeletionAcrossSegmentsInHistoryOrder)
+{
+	RichText<int> doc;
+	doc.insert(0, "ab");
+	doc.insert(2, "cd");
+	const auto peer = generateReplicaID();
+	EXPECT_FALSE(doc.apply(Deletion(peer, 10, doc.toClosedRange(2, 2))));
+	EXPECT_FALSE(doc.apply(Deletion(peer, 10, doc.toClosedRange(3, 1))));
+
+	// A concurrent deletion of the same text is still valid after it becomes invisible.
+	const auto range = doc.toClosedRange(1, 3);
+	ASSERT_NE(doc.del(range), 0u);
+	ASSERT_TRUE(doc.apply(Deletion(peer, 10, range)));
+	doc.undo();
+	EXPECT_EQ(doc.toString(), "ad");
+}
+
 TEST(DeletionInsertionTest, OperationOrderNotDeliveryOrderDeterminesVisibility)
 {
 	const auto low = *ReplicaID::from_string("00000000-0000-0000-0000-000000000001");
