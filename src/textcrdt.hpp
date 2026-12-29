@@ -442,6 +442,11 @@ protected:
 		UndoRedoableOp *target = op->target;
 		if (target->undoredo && *op < *target->undoredo)
 			return; // LWW - last write wins
+		if (!target->hasUndo())
+		{
+			target->undoredo = op; // Already active, but this redo supersedes older undos.
+			return;
+		}
 		switch (target->type())
 		{
 		case OperationType::Insert:
@@ -470,6 +475,11 @@ protected:
 		UndoRedoableOp *target = op->target;
 		if (target->undoredo && *op < *target->undoredo)
 			return; // LWW - last write wins
+		if (target->hasUndo())
+		{
+			target->undoredo = op; // Already undone, but this undo supersedes older redos.
+			return;
+		}
 		switch (target->type())
 		{
 		case OperationType::Insert:

@@ -149,6 +149,49 @@ TEST(PlainTextTest, ConcurrentPrependKeepsLeftSubtreeTogether)
 	EXPECT_EQ(second.toString(), "ByxAB");
 }
 
+TEST(PlainTextTest, ConcurrentUndoOfInsertionKeepsNewestVersion)
+{
+	PlainText<> doc;
+	const OperationID target{doc.replicaID(), static_cast<uint32_t>(doc.insert(0, "abc"))};
+	const auto peer = generateReplicaID();
+	ASSERT_TRUE(doc.apply(UndoOperation(peer, 10, target)));
+	ASSERT_TRUE(doc.apply(UndoOperation(generateReplicaID(), 12, target)));
+	// The second undo must supersede a late redo even though both undos hide the same text.
+	ASSERT_TRUE(doc.apply(RedoOperation(peer, 11, target)));
+	EXPECT_TRUE(doc.empty());
+	ASSERT_TRUE(doc.apply(RedoOperation(peer, 13, target)));
+	EXPECT_EQ(doc.toString(), "abc");
+}
+
+TEST(PlainTextTest, ConcurrentRedoOfDeletionKeepsNewestVersion)
+{
+	PlainText<> doc;
+	doc.insert(0, "abc");
+	const OperationID target{doc.replicaID(), static_cast<uint32_t>(doc.del(1, 2))};
+	doc.undo();
+	const auto peer = generateReplicaID();
+	ASSERT_TRUE(doc.apply(RedoOperation(peer, 10, target)));
+	ASSERT_TRUE(doc.apply(RedoOperation(generateReplicaID(), 12, target)));
+	ASSERT_TRUE(doc.apply(UndoOperation(peer, 11, target)));
+	EXPECT_EQ(doc.toString(), "ac");
+	ASSERT_TRUE(doc.apply(UndoOperation(peer, 13, target)));
+	EXPECT_EQ(doc.toString(), "abc");
+}
+
+TEST(RichTextTest, ConcurrentRedoOfFormatRestoresPreviousStyleOnUndo)
+{
+	RichText<int> doc;
+	doc.insert(0, "abc");
+	doc.format(1, 0, 3, 7);
+	const OperationID target{doc.replicaID(), static_cast<uint32_t>(doc.format(1, 1, 2, 9))};
+	doc.undo();
+	doc.redo();
+	ASSERT_TRUE(doc.apply(RedoOperation(generateReplicaID(), 10, target)));
+	EXPECT_EQ(doc.explicitStyle(1, 1), 9);
+	doc.undo();
+	EXPECT_EQ(doc.explicitStyle(1, 1), 7);
+}
+
 TEST(PlainTextTest, UndoRedoInsertion)
 {
 	PlainText<> text;
