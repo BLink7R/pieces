@@ -75,8 +75,7 @@ struct SentinelNode
 		: node(node), index(index) {}
 };
 
-// a grow only b+tree
-// find method is provided by derived classes
+// Derived classes provide search and choose which mutations to expose.
 template <typename K, typename Leaf, uint8_t N, typename Summarizer>
 	requires std::is_base_of_v<Node<K, 2 * N - 1>, Leaf>
 class BPlusTree
@@ -178,6 +177,16 @@ protected:
 		}
 	}
 
+	void eraseLeaf(LeafNodeT *leaf, uint8_t index)
+	{
+		assert(index < leaf->count);
+		auto *removed = leaf->get(index);
+		eraseEntry(leaf, index);
+		--sz;
+		// Ancestor maxima may have pointed to this cell until rebalancing finished.
+		delete removed;
+	}
+
 	static void updateAncestors(NodeT *node)
 	{
 		for (NodeT *current = node; current->parent; current = current->parent)
@@ -191,6 +200,96 @@ protected:
 	}
 
 private:
+	// Shift slots without destroying their contents. move() also repairs
+	// the parent/index of each child or the leaf/index of each pinned cell.
+	template <typename NodeType>
+	static void closeGap(NodeType *node, uint8_t index)
+	{
+		--node->count;
+		for (uint8_t i = index; i < node->count; ++i)
+			node->move(i + 1, i);
+	}
+
+	template <typename NodeType>
+	static void refreshParentKey(NodeType *node)
+	{
+		node->parent->keys[node->index] = Summarizer()(node->keys.data(), node->count);
+	}
+
+	template <typename NodeType>
+	void eraseEntry(NodeType *node, uint8_t index)
+	{
+		closeGap(node, index);
+		auto *parent = node->parent;
+		if (!parent)
+		{
+			// Keep the empty root leaf and its end sentinel for reuse.
+			if constexpr (std::is_same_v<NodeType, InternalNodeT>)
+			{
+				if (node->count == 1)
+				{
+					root = node->subs[0];
+					root->parent = nullptr;
+					root->index = 0;
+					delete node;
+				}
+			}
+			return;
+		}
+		if (node->count >= N)
+		{
+			updateAncestors(node);
+			return;
+		}
+
+		const auto slot = node->index;
+		auto *left = slot ? static_cast<NodeType *>(parent->subs[slot - 1]) : nullptr;
+		auto *right = slot + 1 < parent->count ? static_cast<NodeType *>(parent->subs[slot + 1]) : nullptr;
+		if (left && left->count > N)
+		{
+			for (uint8_t i = node->count; i > 0; --i)
+				node->move(i - 1, i);
+			--left->count;
+			left->move(left->count, node, 0);
+			++node->count;
+			refreshParentKey(left);
+		}
+		else if (right && right->count > N)
+		{
+			right->move(0, node, node->count);
+			++node->count;
+			closeGap(right, 0);
+			refreshParentKey(right);
+		}
+		else
+		{
+			// N - 1 and N slots fit exactly. Keep the left node so first never moves.
+			auto *keep = left ? left : node;
+			auto *drop = left ? node : right;
+			assert(drop && keep->count + drop->count == ORDER);
+			for (uint8_t i = 0; i < drop->count; ++i)
+				drop->move(i, keep, keep->count + i);
+			keep->count = ORDER;
+			if constexpr (std::is_same_v<NodeType, LeafNodeT>)
+			{
+				keep->next = drop->next;
+				if (keep->next.isSpecial())
+				{
+					last = keep;
+					keep->next.asSpecial()->node = keep;
+				}
+				else
+					keep->next->prev = keep;
+			}
+			refreshParentKey(keep);
+			eraseEntry(parent, drop->index);
+			delete drop;
+			return;
+		}
+		refreshParentKey(node);
+		updateAncestors(parent);
+	}
+
 	void swapStorage(BPlusTree &other) noexcept
 	{
 		std::swap(root, other.root);
@@ -764,5 +863,15 @@ public:
 		base_it = this->insertLeaf(base_it.node, base_it.index, cell.get());
 		cell.release();
 		return Iterator(base_it.node, base_it.index);
+	}
+
+	// Only the erased iterator is invalidated. The successor may change leaves.
+	Iterator erase(Iterator it)
+	{
+		assert(!it.isNull());
+		auto pos = it.toBaseIter();
+		++it;
+		this->eraseLeaf(pos.node, pos.index);
+		return it;
 	}
 };

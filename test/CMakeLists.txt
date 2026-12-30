@@ -10,6 +10,7 @@ target_link_libraries(random_test PRIVATE GTest::gtest GTest::gtest_main stduuid
 
 add_executable(unit_test
     unittest.cpp
+    treeerase.cpp
     formatinsert.cpp
     ../src/text.cpp
 )
