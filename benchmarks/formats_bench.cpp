@@ -68,7 +68,6 @@ void operator delete(void *p, size_t, std::align_val_t) noexcept { allocation_me
 void operator delete[](void *p, size_t, std::align_val_t) noexcept { allocation_meter::release(p); }
 #endif
 
-#include "format.hpp"
 #include "richtextcrdt.hpp"
 
 namespace
@@ -128,36 +127,12 @@ public:
 
 struct Fixture
 {
-    std::vector<StoredFormat<int>> ops;
-    Formats seed;
-    std::vector<Formats> tables;
     std::unique_ptr<BenchDoc> doc;
     std::vector<uint32_t> history;
 };
 
-bool isMicro(const std::string &scenario) { return scenario.rfind("formats_", 0) == 0; }
 void setup(Fixture &f, const std::string &scenario, size_t pieces, size_t keys, size_t operations)
 {
-    if (isMicro(scenario))
-    {
-        f.ops.reserve(keys + 1);
-        std::vector<std::pair<int, StoredRangeOp *>> entries;
-        for (size_t k = 0; k < keys; ++k)
-        {
-            f.ops.emplace_back(static_cast<int>(k), static_cast<int>(k));
-            entries.emplace_back(static_cast<int>(k), &f.ops.back());
-        }
-        f.ops.emplace_back(0, 999);
-        f.seed = Formats(entries);
-        f.tables.reserve(pieces);
-        for (size_t i = 0; i < pieces; ++i)
-        {
-            if (scenario == "formats_copy") f.tables.emplace_back();
-            else if (scenario == "formats_unique_update") f.tables.emplace_back(entries);
-            else f.tables.push_back(f.seed);
-        }
-        return;
-    }
     f.doc = std::make_unique<BenchDoc>();
     // Separate insertion segments keep the document fragmented under uniform styles.
     for (size_t i = 0; i < pieces; ++i) f.doc->append('x');
@@ -172,17 +147,6 @@ void setup(Fixture &f, const std::string &scenario, size_t pieces, size_t keys, 
 
 uint64_t workload(Fixture &f, const std::string &scenario, size_t pieces, size_t keys, size_t operations)
 {
-    if (isMicro(scenario))
-    {
-        for (auto &table : f.tables)
-        {
-            if (scenario == "formats_copy") table = f.seed;
-            else if (scenario == "formats_same_update") table.set(0, &f.ops[0]);
-            else if (scenario == "formats_missing_remove") table.remove(static_cast<int>(keys + 1));
-            else table.set(0, &f.ops.back());
-        }
-        return pieces;
-    }
     if (scenario != "document_overlap_undo_redo")
     {
         for (size_t i = 0; i < operations; ++i) f.doc->set(0, 0, pieces, static_cast<int>(i + 2));
@@ -207,53 +171,40 @@ uint64_t workload(Fixture &f, const std::string &scenario, size_t pieces, size_t
 uint64_t validate(const Fixture &f, const std::string &scenario, size_t pieces, size_t keys, size_t operations)
 {
     uint64_t checksum = 0;
-    if (isMicro(scenario))
+    require(f.doc->size() == pieces);
+    if (scenario != "document_overlap_undo_redo")
     {
-        bool changed = scenario == "formats_shared_update" || scenario == "formats_unique_update";
-        for (const auto &table : f.tables)
+        for (size_t offset = 0; offset < pieces; ++offset)
         {
-            require(table.size() == keys);
-            require(table[0] == (changed ? &f.ops.back() : &f.ops[0]));
-            checksum += table.size() + static_cast<const StoredFormat<int> *>(table[0])->value.value();
+            require(f.doc->explicitStyle(0, offset) == static_cast<int>(operations + 1));
+            checksum += static_cast<uint64_t>(operations + 2);
+            if (keys > 1)
+            {
+                require(f.doc->explicitStyle(1, offset) == 1);
+                checksum += 2;
+            }
         }
     }
     else
     {
-        require(f.doc->size() == pieces);
-        if (scenario != "document_overlap_undo_redo")
+        // Independently replay the final set/clear values after all redos.
+        std::vector<std::optional<int>> expected(keys * pieces, 1);
+        uint32_t state = 0x12345678;
+        auto random = [&state]() { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state; };
+        for (size_t i = 0; i < operations; ++i)
         {
-            for (size_t offset = 0; offset < pieces; ++offset)
-            {
-                require(f.doc->explicitStyle(0, offset) == static_cast<int>(operations + 1));
-                checksum += static_cast<uint64_t>(operations + 2);
-                if (keys > 1)
-                {
-                    require(f.doc->explicitStyle(1, offset) == 1);
-                    checksum += 2;
-                }
-            }
+            size_t begin = random() % pieces;
+            size_t end = begin + 1 + random() % (pieces - begin);
+            for (size_t offset = begin; offset < end; ++offset)
+                expected[(i % keys) * pieces + offset] = i % 4 == 0 ? std::optional<int>{} : std::optional<int>{static_cast<int>(i)};
         }
-        else
-        {
-            // Independently replay the final set/clear values after all redos.
-            std::vector<std::optional<int>> expected(keys * pieces, 1);
-            uint32_t state = 0x12345678;
-            auto random = [&state]() { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state; };
-            for (size_t i = 0; i < operations; ++i)
+        for (size_t offset = 0; offset < pieces; ++offset)
+            for (size_t key = 0; key < keys; ++key)
             {
-                size_t begin = random() % pieces;
-                size_t end = begin + 1 + random() % (pieces - begin);
-                for (size_t offset = begin; offset < end; ++offset)
-                    expected[(i % keys) * pieces + offset] = i % 4 == 0 ? std::optional<int>{} : std::optional<int>{static_cast<int>(i)};
+                auto value = f.doc->explicitStyle(static_cast<int>(key), offset);
+                require(value == expected[key * pieces + offset]);
+                checksum += value ? static_cast<uint64_t>(*value + 1) : 0;
             }
-            for (size_t offset = 0; offset < pieces; ++offset)
-                for (size_t key = 0; key < keys; ++key)
-                {
-                    auto value = f.doc->explicitStyle(static_cast<int>(key), offset);
-                    require(value == expected[key * pieces + offset]);
-                    checksum += value ? static_cast<uint64_t>(*value + 1) : 0;
-                }
-        }
     }
     return checksum;
 }
@@ -268,8 +219,7 @@ int main(int argc, char **argv)
 #endif
         if (argc != 5) throw std::runtime_error("usage: formats_bench SCENARIO PIECES KEYS OPERATIONS");
         std::string scenario(argv[1]);
-        const std::vector<std::string> allowed = {"formats_copy", "formats_shared_update", "formats_unique_update",
-            "formats_same_update", "formats_missing_remove", "document_shared", "document_diverse", "document_overlap_undo_redo"};
+        const std::vector<std::string> allowed = {"document_shared", "document_diverse", "document_overlap_undo_redo"};
         require(std::find(allowed.begin(), allowed.end(), scenario) != allowed.end());
         auto parse = [](const char *text)
         {
@@ -299,7 +249,7 @@ int main(int argc, char **argv)
         Sample before, after;
         int64_t peak_bytes = 0, elapsed_ns = 0;
         uint64_t count = 0, checksum = 0;
-        size_t actual_pieces = pieces;
+        size_t actual_pieces;
         {
             Fixture fixture;
             setup(fixture, scenario, pieces, keys, operations);
@@ -313,7 +263,7 @@ int main(int argc, char **argv)
             elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
             // Validation and result serialization are outside measurement.
             checksum = validate(fixture, scenario, pieces, keys, operations);
-            if (fixture.doc) actual_pieces = fixture.doc->pieceCount();
+            actual_pieces = fixture.doc->pieceCount();
         }
         auto after_teardown = snapshot();
         std::cout << "{\"scenario\":\"" << scenario << "\",\"pieces\":" << pieces

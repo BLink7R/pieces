@@ -480,8 +480,7 @@ public:
 		it->len = offset;
 		new_node.seg_offset += offset;
 		new_node.len -= offset;
-		it.key() = it->size(); // no need to update(), insertBefore() will do it
-		this->update(it, it);
+		this->update(it);
 
 		auto new_it = this->insertAfter(it, new_node);
 		static_cast<Segment<CharT> *>(it->seg)->insertPiece(&*new_it); // split only applies to text pieces

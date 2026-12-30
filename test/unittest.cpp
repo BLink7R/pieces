@@ -2,7 +2,6 @@
 #include "../wasm/richtext.hpp"
 #include <variant>
 
-#include "format.hpp"
 #include "simpletext.hpp"
 #include "text.hpp"
 
@@ -848,6 +847,92 @@ struct LifetimeValue
 };
 }
 
+TEST(TreeLookupTest, EmptyTreesAndMovedFromTreesHaveNoFirstElement)
+{
+	OrderedSet<int, 2> set;
+	EXPECT_EQ(set.begin(), set.end());
+	EXPECT_EQ(set.find(1), set.end());
+	EXPECT_EQ(set.lowerBound(1), set.end());
+	EXPECT_EQ(set.upperBound(1), set.end());
+	set.insert(1);
+	auto movedSet = std::move(set);
+	EXPECT_EQ(set.begin(), set.end());
+	EXPECT_EQ(*movedSet.begin(), 1);
+
+	Sequence<size_t, LifetimeValue, 2> seq;
+	EXPECT_EQ(seq.begin(), seq.end());
+	EXPECT_EQ(seq.begin().position(), 0u);
+	seq.insertBefore(seq.end(), LifetimeValue(1));
+	auto movedSeq = std::move(seq);
+	EXPECT_EQ(seq.begin(), seq.end());
+	EXPECT_EQ(movedSeq.begin()->key, 1);
+}
+
+TEST(TreeLookupTest, ExactLookupAndBoundsAcrossDuplicateLeaves)
+{
+	OrderedSet<int, 2> tree;
+	tree.insert(2);
+	tree.insert(6);
+	for (int i = 0; i < 20; ++i)
+		tree.insert(4);
+	for (int missing : {1, 3, 5, 7})
+		EXPECT_EQ(tree.find(missing), tree.end());
+	EXPECT_EQ(*tree.lowerBound(3), 4);
+	EXPECT_EQ(tree.find(4), tree.lowerBound(4));
+	auto it = tree.lowerBound(4);
+	for (int i = 0; i < 20; ++i, ++it)
+	{
+		ASSERT_NE(it, tree.end());
+		EXPECT_EQ(*it, 4);
+	}
+	EXPECT_EQ(it, tree.upperBound(4));
+	EXPECT_EQ(it, tree.find(6));
+	EXPECT_EQ(tree.upperBound(6), tree.end());
+}
+
+TEST(TreeLifetimeTest, OverAlignedValueRecoversPinnedCellAfterSplits)
+{
+	struct alignas(32) Aligned
+	{
+		int key;
+		bool operator<(const Aligned &other) const { return key < other.key; }
+	};
+	using Tree = OrderedSet<Aligned, 2>;
+	Tree tree;
+	auto pinned = tree.insert(Aligned{40});
+	auto *value = &*pinned;
+	for (int n = 0; n < 40; ++n)
+		tree.insert(Aligned{n});
+	Tree::Iterator recovered(value);
+	ASSERT_EQ(recovered, pinned);
+	EXPECT_EQ(recovered, tree.find(Aligned{40}));
+	EXPECT_EQ((--recovered)->key, 39);
+}
+
+TEST(TreeLookupTest, SingleUpdatePropagatesAndPositionRefreshIsIdempotent)
+{
+	struct Item
+	{
+		size_t units;
+		size_t size() const { return units; }
+	};
+	Sequence<size_t, Item, 2> seq;
+	for (int n = 0; n < 32; ++n)
+		seq.insertBefore(seq.end(), Item{1});
+	auto pinned = seq.find(24);
+	auto changed = seq.find(3);
+	changed->units = 5;
+	seq.update(changed);
+	EXPECT_EQ(seq.end().position(), 36u);
+	EXPECT_EQ(seq.find(7), changed);
+	EXPECT_NE(seq.find(8), changed);
+	pinned.update();
+	EXPECT_EQ(pinned.position(), 28u);
+	pinned.update();
+	EXPECT_EQ(pinned.position(), 28u);
+	EXPECT_EQ(seq.find(28), pinned);
+}
+
 TEST(TreeLifetimeTest, OrderedSetOwnsCellsAcrossSplitsAndMoves)
 {
 	using Tree = OrderedSet<LifetimeValue, 4>;
@@ -907,60 +992,22 @@ TEST(TreeLifetimeTest, EmptyTreesCanBeDestroyedAndMoved)
 	EXPECT_EQ(destination.size(), 0u);
 }
 
-TEST(FormatsTest, NormalizesBatchUpdatesAndPreservesClearOperations)
+TEST(ReplicaStorageTest, MissingReplicaCannotAliasNextReplicaWithSameStamp)
 {
-	StoredDeletion a, b;
-	StoredFormat<int> cleared(4, std::nullopt);
-	Formats formats({{4, &a}, {-3, &a}, {4, &b}, {8, &a}, {8, nullptr}, {9, nullptr}});
-	ASSERT_EQ(formats.size(), 2u);
-	EXPECT_EQ(formats.toVector().front().first, -3);
-	EXPECT_EQ(formats[4], &b);
-	formats.add({{4, &a}, {-3, nullptr}, {4, &cleared}, {7, &b}, {7, nullptr}});
-	ASSERT_EQ(formats.size(), 1u);
-	EXPECT_EQ(formats[4], &cleared);
-	formats.set(4, nullptr);
-	EXPECT_TRUE(formats.empty());
-	EXPECT_EQ(formats.raw(), nullptr);
-	formats.add({{1, nullptr}, {1, &a}});
-	EXPECT_EQ(formats[1], &a);
-}
-
-TEST(FormatsTest, SharedStorageSurvivesCopiesMovesAndReplacement)
-{
-	StoredDeletion a, b;
-	for (int count = 1; count <= 16; ++count)
-	{
-		std::vector<std::pair<int, StoredRangeOp *>> entries;
-		for (int key = 0; key < count; ++key) entries.emplace_back(key, &a);
-		Formats original(entries);
-		Formats copy = original;
-		EXPECT_EQ(original.raw(), copy.raw());
-		copy.set(0, &b);
-		EXPECT_EQ(original[0], &a);
-		EXPECT_EQ(copy[0], &b);
-		copy = copy;
-		copy = std::move(copy);
-		Formats moved(std::move(copy));
-		EXPECT_TRUE(copy.empty());
-		original.clear();
-		for (int key = 0; key < count; ++key) EXPECT_EQ(moved[key], key ? &a : &b);
-		copy = moved;
-		moved.clear();
-		EXPECT_EQ(copy[0], &b);
-	}
-}
-
-TEST(FormatsTest, LayoutChecksAlignmentAndOverflow)
-{
-	for (size_t count = 0; count < 17; ++count)
-	{
-		auto layout = pieces_detail::FormatArray::layout(count);
-		EXPECT_EQ(layout.names % alignof(int), 0u);
-		EXPECT_EQ(layout.ops % alignof(StoredRangeOp *), 0u);
-		EXPECT_GE(layout.ops, layout.names + count * sizeof(int));
-		EXPECT_EQ(layout.bytes, layout.ops + count * sizeof(StoredRangeOp *));
-	}
-	EXPECT_THROW(pieces_detail::FormatArray::layout(std::numeric_limits<size_t>::max()), std::bad_array_new_length);
+	TextCRDT<> doc;
+	const auto missing = ReplicaID::from_string("00000000-0000-0000-0000-000000000001").value();
+	const auto author = ReplicaID::from_string("00000000-0000-0000-0000-000000000002").value();
+	ASSERT_TRUE(doc.apply(Insertion<char>(author, 2, doc.insertAnchor(0), "abc")));
+	const Anchor invalid(missing, 2, 1);
+	EXPECT_EQ(doc.offset(invalid), std::string::npos);
+	EXPECT_FALSE(doc.apply(Insertion<char>(author, 3, invalid, "X")));
+	EXPECT_FALSE(doc.apply(UndoOperation(author, 3, {missing, 2})));
+	EXPECT_EQ(doc.toString(), "abc");
+	ASSERT_TRUE(doc.apply(UndoOperation(author, 3, {author, 2})));
+	EXPECT_FALSE(doc.apply(RedoOperation(author, 4, {missing, 2})));
+	EXPECT_EQ(doc.toString(), "");
+	ASSERT_TRUE(doc.apply(RedoOperation(author, 4, {author, 2})));
+	EXPECT_EQ(doc.toString(), "abc");
 }
 
 TEST(ReplicaStorageTest, SparseStampsUseDenseStorage)

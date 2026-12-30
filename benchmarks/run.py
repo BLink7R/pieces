@@ -11,9 +11,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-SCENARIOS = ["formats_copy", "formats_shared_update", "formats_unique_update",
-             "formats_same_update", "formats_missing_remove", "document_shared",
-             "document_diverse", "document_overlap_undo_redo"]
+SCENARIOS = ["document_shared", "document_diverse", "document_overlap_undo_redo"]
 
 
 def positive(value):
@@ -90,8 +88,6 @@ def main():
             assert heap["instrumented"] and all(not x["instrumented"] for x in samples)
             assert all(x["checksum"] == heap["checksum"] for x in samples), "speed/memory workloads disagree"
             assert heap["allocations"] >= 0 and heap["allocated_bytes"] >= heap["peak_extra_bytes"] >= 0
-            if scenario.startswith("formats_"):
-                assert heap["retained_after_teardown_bytes"] == 0, "Formats fixture leaked requested heap bytes"
             times = [x["elapsed_ns"] for x in samples]
             median = statistics.median(times)
             row = {k: v for k, v in heap.items() if k not in ("elapsed_ns", "instrumented", "compiler")}
@@ -108,7 +104,7 @@ def main():
         writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
-    lines = ["# Formats benchmark baseline", "", f"- UTC: {metadata['utc']}",
+    lines = ["# Range formatting benchmark baseline", "", f"- UTC: {metadata['utc']}",
              f"- Platform: {metadata['platform']}", f"- CPU: {metadata['processor']}", f"- Compiler: {metadata['compiler']}",
              f"- Core commit: `{metadata['commit']}`",
              f"- Pieces: {args.pieces}; document edits: {args.operations}; timing samples: {args.repeats}; warmups: {args.warmups}",
@@ -120,9 +116,9 @@ def main():
         lines.append(f"| {r['scenario']} | {r['keys']} | {r['median_ns']/1e6:.3f} | {r['ns_per_operation']:.1f} | "
                      f"{r['allocations']} | {r['allocated_bytes']/1024:.1f} | {r['setup_live_bytes']/1024:.1f} | "
                      f"{r['peak_extra_bytes']/1024:.1f} | {r['retained_after_teardown_bytes']/1024:.1f} |")
-    lines += ["", "Allocation bytes exclude profiler headers, allocator overhead, stack and direct malloc allocations; these are not RSS measurements.",
-              "Retained bytes include setup and workload allocations still live after fixture destruction, not just the COW array.",
-              "`formats_*` ns/op counts one table operation; document ns/op counts one range edit/undo/redo. These units are not interchangeable.", ""]
+    lines += ["", "Allocation bytes exclude profiler headers, allocator overhead, stack and direct malloc allocations.",
+              "Retained bytes include setup and workload allocations still live after fixture destruction.",
+              "Each operation is one range edit, undo or redo.", ""]
     prefix.with_suffix(".md").write_text("\n".join(lines), encoding="utf-8")
     print(f"Wrote {prefix}.json/.csv/.md")
 

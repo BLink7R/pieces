@@ -38,7 +38,7 @@ public:
 
 	StoredRangeOp *winnerBefore(Iterator it) const
 	{
-		if (this->size() == 0 || it == this->begin())
+		if (it == this->begin())
 			return nullptr;
 		--it;
 		return it->winner;
@@ -47,8 +47,7 @@ public:
 	template <typename PieceTree>
 	Iterator lowerBound(size_t history_offset, const PieceTree &piece_tree) const
 	{
-		return this->find(history_offset,
-						  [&piece_tree](const RangeTag &tag, size_t offset)
+		return Base::lowerBound(history_offset, [&piece_tree](const RangeTag &tag, size_t offset)
 		{
 			return piece_tree.historyOffset(tag.anchor) < offset;
 		});
@@ -57,10 +56,9 @@ public:
 	template <typename PieceTree>
 	Iterator upperBound(size_t history_offset, const PieceTree &piece_tree) const
 	{
-		return this->find(history_offset,
-						  [&piece_tree](const RangeTag &tag, size_t offset)
+		return Base::upperBound(history_offset, [&piece_tree](size_t offset, const RangeTag &tag)
 		{
-			return piece_tree.historyOffset(tag.anchor) <= offset;
+			return offset < piece_tree.historyOffset(tag.anchor);
 		});
 	}
 
@@ -68,8 +66,6 @@ public:
 	template <typename PieceTree>
 	StoredRangeOp *winnerAt(size_t history_offset, const PieceTree &piece_tree, bool include_at_offset) const
 	{
-		if (this->size() == 0)
-			return nullptr;
 		auto it = include_at_offset
 					  ? upperBound(history_offset, piece_tree)
 					  : lowerBound(history_offset, piece_tree);

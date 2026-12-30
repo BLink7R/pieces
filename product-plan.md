@@ -95,7 +95,7 @@ await doc.flush()
 
 ### 3.4 必须先解决的历史完整性问题
 
-当前 `storeOp` 拒绝同作者较小的 stamp，`frontline` 只记录各作者最大 stamp；因此它只在**每个作者的已知历史为完整前缀**时可靠。Lamport stamp 允许跳号，不能凭 `stamp + 1` 补洞。批量 `apply` 不能再忽略单条失败。`OrderedSet::find` 的返回值要检查 ID 相等；`diff` 导出文本按显式长度，包含内嵌 NUL。
+当前 `storeOp` 拒绝同作者较小的 stamp，`frontline` 只记录各作者最大 stamp；因此它只在**每个作者的已知历史为完整前缀**时可靠。Lamport stamp 允许跳号，不能凭 `stamp + 1` 补洞。批量 `apply` 不能再忽略单条失败。`OrderedSet::find` 已按副本 ID 精确匹配。`diff` 导出文本按显式长度，包含内嵌 NUL。
 
 返回值至少区分 `Applied / AlreadyKnown / MissingDependency / Invalid / UnsupportedVersion / IdentityConflict / LimitExceeded`。同 ID 且内容相同才算重复；冲突应当停止。先解析和校验整批，再按因果顺序处理。第一版允许返回已接受前缀和失败下标，失败即停，持久化所接受的前缀，之后从真实版本续传。若发生无法保证内存状态一致的内部错误，丢弃会话实例，从最后确认的历史恢复。不能把 `beginGroup/endGroup` 当作数据库事务或回滚能力。
 

@@ -35,6 +35,10 @@ struct Replica
 	{
 		return id < other;
 	}
+	friend bool operator<(const ReplicaID &id, const Replica &replica)
+	{
+		return id < replica.id;
+	}
 };
 
 struct StoredAnchor

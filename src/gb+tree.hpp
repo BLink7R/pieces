@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <functional>
 #include <memory>
 #include <cstdint>
 #include <type_traits>
@@ -177,6 +178,18 @@ protected:
 		}
 	}
 
+	static void updateAncestors(NodeT *node)
+	{
+		for (NodeT *current = node; current->parent; current = current->parent)
+		{
+			K new_key = Summarizer()(current->keys.data(), current->count);
+			if (new_key != current->parent->keys[current->index])
+				current->parent->keys[current->index] = new_key;
+			else
+				break;
+		}
+	}
+
 private:
 	void swapStorage(BPlusTree &other) noexcept
 	{
@@ -224,14 +237,7 @@ private:
 		node->set(index, std::forward<Args>(args)...);
 		++node->count;
 
-		for (NodeT *current = node; current->parent; current = current->parent)
-		{
-			K new_key = Summarizer()(current->keys.data(), current->count);
-			if (new_key != current->parent->keys[current->index])
-				current->parent->keys[current->index] = new_key;
-			else
-				break;
-		}
+		updateAncestors(node);
 	}
 
 	template <typename NodeType, typename... Args>
@@ -278,9 +284,12 @@ private:
 
 // leaf node types when we want to get iterators from value ptrs
 template <typename V, typename L>
-struct PinnedCell : public BaseIter<L>
+struct PinnedCell
 {
+	// A standard-layout cell and its first member are pointer-interconvertible.
 	mutable V value{};
+	L *node{nullptr};
+	uint8_t index{0};
 
 	PinnedCell() = default;
 	PinnedCell(V val)
@@ -288,8 +297,9 @@ struct PinnedCell : public BaseIter<L>
 
 	static PinnedCell *cellOf(V *val)
 	{
-		// assert((size_t)(&cell->value) - (size_t)cell.raw() == sizeof(BaseIter<L>));
-		return reinterpret_cast<PinnedCell *>((size_t)val - sizeof(BaseIter<L>));
+		static_assert(std::is_standard_layout_v<PinnedCell>,
+					  "Recovering an iterator from a value pointer requires a standard-layout cell");
+		return reinterpret_cast<PinnedCell *>(val);
 	}
 };
 
@@ -425,25 +435,31 @@ struct LeafNode : public Node<K, N>
 };
 
 template <typename K, uint8_t N>
-struct KeyOnlyLeafNode : public Node<K *, N>
+struct KeyOnlyLeafNode;
+
+template <typename K, uint8_t N>
+using KeyCell = PinnedCell<K, KeyOnlyLeafNode<K, N>>;
+
+template <typename K, uint8_t N>
+struct KeyOnlyLeafNode : public Node<KeyCell<K, N> *, N>
 {
 	using Cell = PinnedCell<K, KeyOnlyLeafNode>;
 	using NodePtr = TaggedPtr<KeyOnlyLeafNode, SentinelNode<KeyOnlyLeafNode>>;
 	NodePtr prev;
 	NodePtr next;
 
-	KeyOnlyLeafNode() : Node<K *, N>(true) {}
+	KeyOnlyLeafNode() : Node<Cell *, N>(true) {}
 
 	Cell *get(uint8_t index)
 	{
-		return Cell::cellOf(this->keys[index]);
+		return this->keys[index];
 	}
 
 	void set(uint8_t index, Cell *key)
 	{
 		key->node = this;
 		key->index = index;
-		this->keys[index] = &key->value;
+		this->keys[index] = key;
 	}
 
 	void move(uint8_t index1, uint8_t index2)
@@ -514,8 +530,10 @@ public:
 		Iterator(SentinelNode<LeafNodeT> *cell, K offset = 0)
 			: Base(cell), offset(offset) {}
 
+		// The cell stays pinned across edits, but its cached position can change.
 		void update()
 		{
+			offset = K{};
 			uint8_t index = this->cell->index;
 			for (NodeT *current = this->cell->node; current; current = current->parent)
 			{
@@ -562,7 +580,7 @@ public:
 
 	Iterator begin() const
 	{
-		return Iterator(this->first->subs[0]);
+		return this->size() ? Iterator(this->first, 0, K{}) : end();
 	}
 
 	Iterator end() const
@@ -650,14 +668,8 @@ public:
 
 	void update(Iterator it)
 	{
-		for (NodeT *current = it.node; current->parent; current = current->parent)
-		{
-			K new_key = AddSummarizer<K>()(current->keys.data(), current->count);
-			if (new_key != current->parent->keys[current->index])
-				current->parent->keys[current->index] = new_key;
-			else
-				break;
-		}
+		it.key() = it->size();
+		this->updateAncestors(it.leaf());
 	}
 };
 
@@ -671,10 +683,14 @@ struct MaxSummarizer
 };
 
 template <typename V, uint8_t N>
-class OrderedSet : public BPlusTree<V *, KeyOnlyLeafNode<V, 2 * N - 1>, N, MaxSummarizer<V *>>
+using OrderedSetBase = BPlusTree<KeyCell<V, 2 * N - 1> *, KeyOnlyLeafNode<V, 2 * N - 1>, N,
+								 MaxSummarizer<KeyCell<V, 2 * N - 1> *>>;
+
+template <typename V, uint8_t N>
+class OrderedSet : public OrderedSetBase<V, N>
 {
 protected:
-	using Base = BPlusTree<V *, KeyOnlyLeafNode<V, 2 * N - 1>, N, MaxSummarizer<V *>>;
+	using Base = OrderedSetBase<V, N>;
 	using NodeT = typename Base::NodeT;
 	using InternalNodeT = typename Base::InternalNodeT;
 	using LeafNodeT = typename Base::LeafNodeT;
@@ -691,7 +707,7 @@ public:
 
 	Iterator begin() const
 	{
-		return Iterator(this->first, 0);
+		return this->size() ? Iterator(this->first, 0) : end();
 	}
 
 	Iterator end() const
@@ -699,9 +715,8 @@ public:
 		return Iterator(this->last->next.asSpecial());
 	}
 
-	// TODO: distinguish find/lower_bound/upper_bound
 	template <typename T, typename Compare = std::less<>>
-	Iterator find(const T &key, const Compare &cmp = Compare()) const
+	Iterator lowerBound(const T &key, const Compare &cmp = Compare()) const
 	{
 		NodeT *current = this->root;
 		size_t index = 0;
@@ -709,9 +724,9 @@ public:
 		{
 			auto it = std::lower_bound(
 				current->keys.data(), current->keys.data() + current->count, key,
-				[cmp](const V *a, const T &b)
+				[&cmp](const typename LeafNodeT::Cell *a, const T &b)
 			{
-				return cmp(*a, b);
+				return cmp(a->value, b);
 			});
 			index = it - current->keys.data();
 			if (index >= current->count)
@@ -723,10 +738,27 @@ public:
 		return Iterator(static_cast<LeafNodeT *>(current), static_cast<uint8_t>(index));
 	}
 
+	template <typename T, typename Compare = std::less<>>
+	Iterator upperBound(const T &key, const Compare &cmp = Compare()) const
+	{
+		return lowerBound(key, [&cmp](const V &value, const T &query)
+		{
+			return !cmp(query, value);
+		});
+	}
+
+	template <typename T, typename Compare = std::less<>>
+	Iterator find(const T &key, const Compare &cmp = Compare()) const
+	{
+		auto it = lowerBound(key, cmp);
+		return it != end() && !cmp(key, *it) ? it : end();
+	}
+
+	// Equivalent keys are allowed. Insert before the first equivalent element.
 	template <typename Compare = std::less<V>>
 	Iterator insert(V value, const Compare &cmp = Compare())
 	{
-		auto it = find(value, cmp);
+		auto it = lowerBound(value, cmp);
 		auto cell = std::make_unique<typename LeafNodeT::Cell>(std::move(value));
 		auto base_it = it.toBaseIter();
 		base_it = this->insertLeaf(base_it.node, base_it.index, cell.get());

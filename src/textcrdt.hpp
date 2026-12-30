@@ -551,11 +551,8 @@ protected:
 
 	Replica *getReplica(const ReplicaID &id)
 	{
-		auto it = replicas.find(id, [](const Replica &a, const ReplicaID &b)
-		{
-			return a.id < b;
-		});
-		if (it == replicas.end() || it->id != id)
+		auto it = replicas.find(id);
+		if (it == replicas.end())
 			return &*replicas.insert(Replica{.id = id});
 		return &*it;
 	}

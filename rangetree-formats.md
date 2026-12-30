@@ -76,7 +76,7 @@ BoldTree                    B1.L         B1.R
 
 `W⁺(L)` 和 `W⁻(R)` 分别对应旧实现的**第一个包含的字符**和**最后一个包含的字符**。这两个查询都在目标尚未生效时做。`beforeTag(L)` 则是计算事件前缀的种子，不能用 `W⁻(L)` 或 `L.old` 代替。
 
-当前 [OrderedSet::find](src/gb+tree.hpp) 实际是 lower bound。建议将两种位置查找封装成格式树的显式 API，使用带 `BeforeAll/AfterAll` 次序的查询键，避免构造虚假的最大 stamp 或 UUID。空树先检查 `size()`，缺少 key 用 `styles.find` 返回空，不为读请求创建树。
+[OrderedSet](src/gb+tree.hpp) 的 `find` 精确匹配键。格式树用 `lowerBound` 和 `upperBound` 分别定位同位事件组的起点和终点，无需构造临时 stamp 或 UUID。空树的 `begin() == end()`，缺少 key 时通过 `styles.find` 返回空，不为读请求创建树。
 
 ### 3.1 同位右端点、左端点同时存在
 

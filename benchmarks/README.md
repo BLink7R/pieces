@@ -1,6 +1,5 @@
-# COW and range-format benchmarks
+# Range formatting benchmarks
 
-The `formats_*` microbenchmarks exercise the legacy `Formats` table in isolation.
 The `document_*` workloads use the current RangeTree-based rich-text implementation.
 They are opt-in and are not registered as timing-sensitive CTest tests.
 
@@ -35,18 +34,12 @@ are asserted.
 
 | Scenario | Measured work |
 |---|---|
-| `formats_copy` | Assign a shared attribute table to each preallocated empty table handle. |
-| `formats_shared_update` | Replace one key in each handle, initially sharing one table. |
-| `formats_unique_update` | Replace one key in each independently allocated table. |
-| `formats_same_update` | Set the exact same operation pointer again. |
-| `formats_missing_remove` | Remove a key which does not exist. |
 | `document_shared` | Repeatedly format the entire fragmented document, starting with uniform styles. |
 | `document_diverse` | Same edits with a distinct unrelated winning operation per piece. Requires at least two keys. |
 | `document_overlap_undo_redo` | Deterministic overlapping ranges and clears, followed by undo in reverse order and redo in original order. |
 
-`--pieces` is the table-handle count for microbenchmarks and initial one-character
-piece count for document workloads. `--operations` is the number of range edits;
-it does not change microbenchmark iteration counts. The overlap case performs
+`--pieces` sets the initial number of one-character pieces. `--operations` sets
+the number of range edits. The overlap case performs
 three times that count (edits + undo + redo). Seed and generated ranges are fixed.
 
 ## Measurement boundaries
@@ -63,8 +56,7 @@ three times that count (edits + undo + redo). Seed and generated ranges are fixe
   relative to the pre-setup baseline.
 - `end_live_delta_bytes` is the net change in live bytes during the workload.
 - `retained_after_teardown_bytes` includes both setup and workload allocations
-  remaining after fixture destruction. This exposes incomplete destruction in
-  the existing tree implementation; do not attribute it all to `Formats`.
+  remaining after fixture destruction.
 
 This measures requested C++ heap bytes, not process RSS/private bytes. Allocator
 metadata, instrumentation headers/alignment padding, stack space and direct
@@ -75,5 +67,4 @@ correctness test.
 Every warmup, timing sample, and memory sample runs in a separate process.
 Consequently, unreleased document tree allocations cannot accumulate across
 samples. Warmups warm executable/filesystem caches, not a persistent document.
-The runner checks semantic checksums agree between both builds, and microbenchmark
-fixtures must return to their initial live-byte count after destruction.
+The runner checks that semantic checksums agree between both builds.
