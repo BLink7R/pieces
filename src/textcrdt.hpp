@@ -1,18 +1,17 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <map>
 #include <tuple>
 #include <type_traits>
-#include <unordered_set>
 
 #include "piecetree.hpp"
 #include "rangetree.hpp"
 #include "taggedptr.hpp"
+#include "viewpatch.hpp"
 
-// Plain text CRDT core: insert/delete/undo/redo + diff, without any format support.
-// Rich text support is added by the derived RichTextCRDT (see richtextcrdt.hpp), which
-// overrides the protected virtual hooks below to handle RangeFormat operations.
+// Plain text operations and shared history management.
 template <typename CharT = char>
 class TextCRDT
 {
@@ -26,9 +25,9 @@ protected:
 	PieceTree<4, CharT> piece_tree;
 	RangeTree<4> deletions;
 
-	// Text, paragraph heads and inline objects share placement and inheritance.
+	// All inserted content shares placement and deletion inheritance.
 	template <typename T, typename... Args>
-	bool insertContent(const ReplicaID &replica, uint32_t stamp, const Anchor &anchor, Args &&...args)
+	bool insertContent(const ReplicaID &replica, uint32_t stamp, const Anchor &anchor, ViewPatch *patch, Args &&...args)
 	{
 		auto stored_anchor = toStored(anchor);
 		if (stored_anchor.seg == nullptr)
@@ -39,37 +38,35 @@ protected:
 			return false; // duplicate operation
 
 		segment->anchor = stored_anchor;
-		piece_tree.insert(segment);
+		auto it = piece_tree.insert(segment);
+		if (patch && !it->isRemoved())
+			patch->splice(it.position().visible, 0, it->len);
 		return true;
 	}
 
-	// hooks for the derived rich-text class to process RangeFormat operations
-	virtual bool applyFormatOp(const Operation &op)
+	virtual std::unique_ptr<Operation> exportOp(const StoredOperation &op) const
 	{
-		(void)op;
-		return false;
-	}
-	virtual std::unique_ptr<Operation> exportFormatOp(const StoredRangeOp &) const
-	{
-		return nullptr;
-	}
-	virtual void redoRangeFormat(StoredRangeOp *op)
-	{
-		(void)op;
-		assert(false && "format operation is not supported");
-	}
-	virtual void undoRangeFormat(StoredRangeOp *op)
-	{
-		(void)op;
-		assert(false && "format operation is not supported");
-	}
-
-	// plain text only supports plain text insertion; paragraph head / inline object
-	// insertion is handled by the derived rich-text class.
-	virtual bool applyObjectInsertOp(const Operation &op)
-	{
-		(void)op;
-		return false;
+		const auto &id = op.replica->id;
+		switch (op.type())
+		{
+		case OperationType::Insert:
+		{
+			const auto &segment = static_cast<const Segment<CharT> &>(op);
+			return std::make_unique<Insertion<CharT>>(id, op.stamp, segment.anchor.toAnchor(),
+													  String(segment.data.get(), segment.size));
+		}
+		case OperationType::Delete:
+		{
+			const auto &del = static_cast<const StoredDeletion &>(op);
+			return std::make_unique<Deletion>(id, op.stamp, del.left->anchor.toAnchor(), del.right->anchor.toAnchor());
+		}
+		case OperationType::Undo:
+			return std::make_unique<UndoOperation>(id, op.stamp, static_cast<const StoredUndo &>(op).target->operationID());
+		case OperationType::Redo:
+			return std::make_unique<RedoOperation>(id, op.stamp, static_cast<const StoredRedo &>(op).target->operationID());
+		default:
+			return nullptr;
+		}
 	}
 
 public:
@@ -215,11 +212,7 @@ public:
 		StoredAnchor stored = toStored(anchor);
 		if (stored.seg == nullptr)
 			return String::npos;
-		auto it = piece_tree.find(stored);
-		if (it->isRemoved())
-			return it.position().visible;
-		// it.position().visible is the start of the piece, add the offset within the piece
-		return it.position().visible + (stored.segOffset() - static_cast<int32_t>(it->seg_offset));
+		return piece_tree.visibleOffset(stored);
 	}
 
 	std::vector<OperationID> frontline() const
@@ -250,70 +243,10 @@ public:
 
 			for (auto it = replica.operationsAfter(after_stamp); it != replica.operations.cend(); ++it)
 			{
-				const auto *stored = it->get();
-				if (!stored)
+				if (!*it)
 					continue;
-
-				switch (stored->type())
-				{
-				case OperationType::Insert:
-				{
-					const auto *content = static_cast<const StoredContent *>(stored);
-					assert(content->anchor.seg != nullptr);
-					const auto *parent = content->anchor.seg;
-					Anchor anchor(parent->operationID(), content->anchor.offset);
-					const auto *text_seg = static_cast<const Segment<CharT> *>(content);
-					res.push_back(std::make_unique<Insertion<CharT>>(replica.id, stored->stamp, anchor, String(text_seg->data.get())));
-					break;
-				}
-				case OperationType::ParagraphHead:
-				{
-					const auto *obj = static_cast<const StoredObject<CharT> *>(stored);
-					assert(obj->anchor.seg != nullptr);
-					const auto *parent = obj->anchor.seg;
-					Anchor anchor(parent->operationID(), obj->anchor.offset);
-					res.push_back(std::make_unique<ParagraphHeadInsert>(replica.id, stored->stamp, anchor));
-					break;
-				}
-				case OperationType::InlineObject:
-				{
-					const auto *obj = static_cast<const StoredObject<CharT> *>(stored);
-					assert(obj->anchor.seg != nullptr);
-					const auto *parent = obj->anchor.seg;
-					Anchor anchor(parent->operationID(), obj->anchor.offset);
-					res.push_back(std::make_unique<InlineObjectInsert>(replica.id, stored->stamp, anchor, obj->id));
-					break;
-				}
-				case OperationType::Delete:
-				{
-					const auto *del = static_cast<const StoredDeletion *>(stored);
-					StoredAnchor left_anchor = del->left->anchor;
-					StoredAnchor right_anchor = del->right->anchor;
-					res.push_back(std::make_unique<Deletion>(replica.id, stored->stamp, left_anchor.toAnchor(), right_anchor.toAnchor()));
-					break;
-				}
-				case OperationType::RangeFormat:
-				{
-					auto op = exportFormatOp(*static_cast<const StoredRangeOp *>(stored));
-					if (op)
-						res.push_back(std::move(op));
-					break;
-				}
-				case OperationType::Undo:
-				{
-					const auto *undo = static_cast<const StoredUndo *>(stored);
-					res.push_back(std::make_unique<UndoOperation>(replica.id, stored->stamp, undo->target->operationID()));
-					break;
-				}
-				case OperationType::Redo:
-				{
-					const auto *redo = static_cast<const StoredRedo *>(stored);
-					res.push_back(std::make_unique<RedoOperation>(replica.id, stored->stamp, redo->target->operationID()));
-					break;
-				}
-				default:
-					break;
-				}
+				if (auto op = exportOp(**it))
+					res.push_back(std::move(op));
 			}
 		}
 		// Replica iteration order is unrelated to dependencies. Lamport order puts
@@ -327,44 +260,39 @@ public:
 		return res;
 	}
 
-	void apply(const std::vector<std::unique_ptr<Operation>> &ops)
+	void apply(const std::vector<std::unique_ptr<Operation>> &ops, ViewPatch *patch = nullptr)
 	{
 		for (const auto &op : ops)
 		{
-			apply(*op);
+			apply(*op, patch);
 		}
 	}
 
-	bool apply(const Operation &op)
+	virtual bool apply(const Operation &op, ViewPatch *patch = nullptr)
 	{
 		switch (op.type)
 		{
 		case OperationType::Insert:
-			return insert(static_cast<const Insertion<CharT> &>(op));
+			return insert(static_cast<const Insertion<CharT> &>(op), patch);
 		case OperationType::Delete:
-			return del(static_cast<const Deletion &>(op));
+			return del(static_cast<const Deletion &>(op), patch);
 		case OperationType::Undo:
-			return undo(static_cast<const UndoOperation &>(op));
+			return undo(static_cast<const UndoOperation &>(op), patch);
 		case OperationType::Redo:
-			return redo(static_cast<const RedoOperation &>(op));
-		case OperationType::ParagraphHead:
-		case OperationType::InlineObject:
-			return applyObjectInsertOp(op);
-		case OperationType::RangeFormat:
-			return applyFormatOp(op);
+			return redo(static_cast<const RedoOperation &>(op), patch);
 		default:
 			return false;
 		}
 	}
 
-	bool insert(const Insertion<CharT> &op)
+	bool insert(const Insertion<CharT> &op, ViewPatch *patch = nullptr)
 	{
 		if (op.str.empty())
 			return false; // no-op
-		return insertContent<Segment<CharT>>(op.replica, op.stamp, op.anchor, op.str);
+		return insertContent<Segment<CharT>>(op.replica, op.stamp, op.anchor, patch, op.str);
 	}
 
-	bool del(const Deletion &op)
+	bool del(const Deletion &op, ViewPatch *patch = nullptr)
 	{
 		if (!op.range.begin.isReversed() || op.range.end.isReversed() || op.range.end.isNull())
 			return false; // deletions require closed boundaries
@@ -379,18 +307,15 @@ public:
 		if (!stored_op)
 			return false; // duplicate operation
 
-		auto [left_it, right_it] = deletions.apply(
-			RangeTag(true, begin, stored_op), RangeTag(false, end, stored_op), piece_tree);
-		stored_op->left = &*left_it;
-		stored_op->right = &*right_it;
+		addDeletionTags(stored_op, begin, end);
 
-		redoDel(stored_op);
+		redoDel(stored_op, patch);
 		return true;
 	}
 
 	// TODO: op is received from other replicas, do we need to transform it?
 	// we need to ensure not undo/redo an undo/redo operation before send it to other replicas
-	bool undo(const UndoOperation &op)
+	bool undo(const UndoOperation &op, ViewPatch *patch = nullptr)
 	{
 		auto replica_it = replicas.find(op.target.replica);
 		if (replica_it == replicas.end())
@@ -401,7 +326,7 @@ public:
 		if (target->type() == OperationType::Undo)
 		{
 			target = static_cast<StoredUndo *>(target)->target;
-			return redo(RedoOperation(op.replica, op.stamp, OperationID{target->replica->id, target->stamp}));
+			return redo(RedoOperation(op.replica, op.stamp, OperationID{target->replica->id, target->stamp}), patch);
 		}
 		if (target->type() == OperationType::Redo)
 		{
@@ -410,11 +335,11 @@ public:
 		auto *undo_op = storeOp<StoredUndo>(op.replica, op.stamp, static_cast<UndoRedoableOp *>(target));
 		if (!undo_op)
 			return false;
-		undoOp(undo_op);
+		applyHistory(undo_op, patch);
 		return true;
 	}
 
-	bool redo(const RedoOperation &op)
+	bool redo(const RedoOperation &op, ViewPatch *patch = nullptr)
 	{
 		auto replica_it = replicas.find(op.target.replica);
 		if (replica_it == replicas.end())
@@ -425,7 +350,7 @@ public:
 		if (target->type() == OperationType::Undo)
 		{
 			target = static_cast<StoredUndo *>(target)->target;
-			return undo(UndoOperation(op.replica, op.stamp, OperationID{target->replica->id, target->stamp}));
+			return undo(UndoOperation(op.replica, op.stamp, OperationID{target->replica->id, target->stamp}), patch);
 		}
 		if (target->type() == OperationType::Redo)
 		{
@@ -434,144 +359,180 @@ public:
 		auto *redo_op = storeOp<StoredRedo>(op.replica, op.stamp, static_cast<UndoRedoableOp *>(target));
 		if (!redo_op)
 			return false;
-		redoOp(redo_op);
+		applyHistory(redo_op, patch);
 		return true;
 	}
 
 protected:
-	void redoOp(StoredRedo *op)
+	// Only a newer history operation can change the target's state. Even a
+	// redundant undo/redo supersedes older operations that arrive later.
+	template <typename HistoryOp>
+	void applyHistory(HistoryOp *op, ViewPatch *patch)
 	{
-		UndoRedoableOp *target = op->target;
+		auto *target = op->target;
 		if (target->undoredo && *op < *target->undoredo)
-			return; // LWW - last write wins
-		if (!target->hasUndo())
-		{
-			target->undoredo = op; // Already active, but this redo supersedes older undos.
 			return;
-		}
-		switch (target->type())
+		if constexpr (std::is_same_v<HistoryOp, StoredUndo>)
 		{
-		case OperationType::Insert:
-		case OperationType::ParagraphHead:
-		case OperationType::InlineObject:
-			redoInsertion(static_cast<StoredContent *>(target));
-			break;
-		case OperationType::Delete:
-			redoDel(static_cast<StoredDeletion *>(target));
-			break;
-		case OperationType::RangeFormat:
-			redoRangeFormat(static_cast<StoredRangeOp *>(target));
-			break;
-		case OperationType::Undo:
-		case OperationType::Redo:
-			assert(false && "cannot redo an undo/redo operation directly");
-			break;
-		default:
-			break;
+			if (!target->hasUndo())
+				undoOp(target, patch);
+		}
+		else
+		{
+			if (target->hasUndo())
+				redoOp(target, patch);
 		}
 		target->undoredo = op;
 	}
 
-	void undoOp(StoredUndo *op)
+	virtual void redoOp(UndoRedoableOp *target, ViewPatch *patch)
 	{
-		UndoRedoableOp *target = op->target;
-		if (target->undoredo && *op < *target->undoredo)
-			return; // LWW - last write wins
-		if (target->hasUndo())
-		{
-			target->undoredo = op; // Already undone, but this undo supersedes older redos.
-			return;
-		}
 		switch (target->type())
 		{
 		case OperationType::Insert:
-		case OperationType::ParagraphHead:
-		case OperationType::InlineObject:
-			undoInsertion(static_cast<StoredContent *>(target));
+			redoInsertion(static_cast<StoredContent *>(target), patch);
 			break;
 		case OperationType::Delete:
-			undoDel(static_cast<StoredDeletion *>(target));
-			break;
-		case OperationType::RangeFormat:
-			undoRangeFormat(static_cast<StoredRangeOp *>(target));
-			break;
-		case OperationType::Undo:
-		case OperationType::Redo:
-			assert(false && "cannot undo an undo/redo operation directly");
+			redoDel(static_cast<StoredDeletion *>(target), patch);
 			break;
 		default:
-			break;
+			assert(false && "unsupported redo target");
 		}
-		target->undoredo = op;
 	}
 
-	// A winner sharing this endpoint does not cross it. Use its fallback
-	// on the same side; leave Bad for the tag scan if the candidate is newer.
-	static void seedOld(RangeTag *tag, StoredRangeOp *winner)
+	virtual void undoOp(UndoRedoableOp *target, ViewPatch *patch)
 	{
-		if (winner)
+		switch (target->type())
 		{
-			const auto *side = tag->is_left ? winner->left : winner->right;
-			if (side->anchor == tag->anchor)
+		case OperationType::Insert:
+			undoInsertion(static_cast<StoredContent *>(target), patch);
+			break;
+		case OperationType::Delete:
+			undoDel(static_cast<StoredDeletion *>(target), patch);
+			break;
+		default:
+			assert(false && "unsupported undo target");
+		}
+	}
+
+	// Deletion tags are aligned with piece boundaries. The skyline scan gives
+	// us a fallback for each span, including spans ending at a closed anchor.
+	struct DeletionUpdater
+	{
+		Iterator piece;
+		StoredDeletion *target;
+		ViewPatch *patch;
+		size_t offset;
+		StoredAnchor last_closed_end{};
+		struct Candidate
+		{
+			Piece<CharT> *piece;
+			size_t offset;
+		};
+		std::vector<Candidate> restored;
+
+		DeletionUpdater(Iterator left, StoredDeletion *target, ViewPatch *patch)
+			: piece(left), target(target), patch(patch), offset(patch ? left.position().visible : 0) {}
+
+		void operator()(const StoredAnchor &end, StoredRangeOp *fallback)
+		{
+			while (end.isReversed() ? piece->seg != end.seg || piece->seg_offset != end.segOffset()
+									: last_closed_end != end)
 			{
-				assert(side->status == TagStatus::Active && side->old.isGood());
-				winner = side->old;
+				// Leaf keys still describe the pre-edit view until piece_tree.update().
+				const bool hidden = patch && piece.key().visible == 0;
+				if (patch && !hidden)
+					offset += piece->len;
+				if (piece->tombStone == target)
+				{
+					piece->tombStone = fallback;
+					if (hidden && !piece->isRemoved())
+						restored.push_back({&*piece, offset});
+				}
+				if (!end.isReversed())
+					last_closed_end = StoredAnchor(piece->seg, static_cast<int32_t>(piece->seg_offset + piece->len));
+				++piece;
 			}
 		}
-		if (!winner || *winner < *tag->cur)
-			tag->old = winner;
-		else
-			tag->old.setBad();
+
+		// Reactivation only changes tombstones, so candidate addresses stay valid.
+		void finish()
+		{
+			size_t inserted = 0;
+			for (const auto &item : restored)
+				if (!item.piece->isRemoved())
+				{
+					patch->splice(item.offset + inserted, 0, item.piece->len);
+					inserted += item.piece->len;
+				}
+		}
+	};
+
+	static void updateTombStones(StoredRangeOp *op, Iterator it, Iterator right, ViewPatch *patch)
+	{
+		size_t offset = patch ? it.position().visible : 0;
+		for (;; ++it)
+		{
+			const bool visible = patch && it.key().visible != 0;
+			if (!it->tombStone || *it->tombStone < *op)
+				it->tombStone = op;
+			if (visible)
+			{
+				if (it->isRemoved())
+					patch->splice(offset, it->len, 0);
+				else
+					offset += it->len;
+			}
+			if (it == right)
+				break;
+		}
 	}
 
-	void redoDel(StoredDeletion *target)
+	// Both explicit deletions and undoing an insertion need whole-piece tombstones.
+	void addDeletionTags(StoredDeletion *op, const StoredAnchor &begin, const StoredAnchor &end)
+	{
+		const auto left_offset = piece_tree.splitAt(begin);
+		const auto right_offset = piece_tree.splitAt(end);
+		auto [left_it, right_it] = deletions.apply(
+			RangeTag(true, begin, op), RangeTag(false, end, op), piece_tree, left_offset, right_offset);
+		op->left = &*left_it;
+		op->right = &*right_it;
+	}
+
+	void redoDel(StoredDeletion *target, ViewPatch *patch)
 	{
 		assert(target->left->status == TagStatus::Undone && target->right->status == TagStatus::Undone);
-		auto left_piece = piece_tree.find(target->left->anchor);
-		auto right_piece = piece_tree.find(target->right->anchor);
-
-		// A deletion's closed end belongs to the last piece inside the range.
-		seedOld(target->left, left_piece->tombStone);
-		seedOld(target->right, right_piece->tombStone);
-
-		redoRangeOp(target, [](Piece<CharT> *piece, StoredRangeOp *op)
-		{
-			if (piece->tombStone == nullptr || *piece->tombStone < *op)
-				piece->tombStone = static_cast<StoredRangeOp *>(op);
-		});
-		piece_tree.update(left_piece, right_piece);
+		auto left = piece_tree.find(target->left->anchor);
+		auto right = piece_tree.find(target->right->anchor);
+		deletions.seedOld(target->left, left->tombStone);
+		deletions.seedOld(target->right, right->tombStone);
+		updateTombStones(target, left, right, patch);
+		deletions.redoRangeOp(target);
+		piece_tree.update(left, right);
 	}
 
-	void undoDel(StoredDeletion *target)
+	void undoDel(StoredDeletion *target, ViewPatch *patch)
 	{
-		auto ops_covered = undoRangeOp(target, [target](Piece<CharT> *piece, StoredRangeOp *newest)
+		auto left = piece_tree.find(target->left->anchor);
+		auto right = piece_tree.find(target->right->anchor);
+		DeletionUpdater updater(left, target, patch);
+		for (auto *op : deletions.undoRangeOp(target, updater))
 		{
-			if (piece->tombStone == target)
-				piece->tombStone = static_cast<StoredRangeOp *>(newest);
-		});
-
-		// the `old` tag is already updated in `undoRangeOp`, so directly call `redoRangeOp`
-		for (auto ops : ops_covered)
-		{
-			redoRangeOp(ops, [](Piece<CharT> *piece, StoredRangeOp *op)
-			{
-				if (piece->tombStone == nullptr || *piece->tombStone < *op)
-					piece->tombStone = static_cast<StoredRangeOp *>(op);
-			});
+			// The skyline scan already seeded old. Do not publish temporary restorations.
+			updateTombStones(op, piece_tree.find(op->left->anchor), piece_tree.find(op->right->anchor), nullptr);
+			deletions.redoRangeOp(op);
 		}
-
-		auto left_piece = piece_tree.find(target->left->anchor);
-		auto right_piece = piece_tree.find(target->right->anchor);
-		piece_tree.update(left_piece, right_piece);
+		updater.finish();
+		piece_tree.update(left, right);
 	}
 
-	void redoInsertion(StoredContent *target)
+	void redoInsertion(StoredContent *target, ViewPatch *patch)
 	{
 		if (target->undo_del != nullptr)
-			undoDel(target->undo_del.get());
+			undoDel(target->undo_del.get(), patch);
 	}
 
-	void undoInsertion(StoredContent *target)
+	void undoInsertion(StoredContent *target, ViewPatch *patch)
 	{
 		if (target->undo_del == nullptr)
 		{
@@ -581,224 +542,11 @@ protected:
 
 			auto begin = StoredAnchor(target, -target->size);
 			auto end = StoredAnchor(target, target->size);
-			auto [left_it, right_it] = deletions.apply(
-				RangeTag(true, begin, stored_op), RangeTag(false, end, stored_op), piece_tree);
-			stored_op->left = &*left_it;
-			stored_op->right = &*right_it;
+			addDeletionTags(stored_op, begin, end);
 
 			target->undo_del.reset(stored_op);
 		}
-		redoDel(target->undo_del.get());
-	}
-
-	template <typename UpdateFunc>
-	void redoRangeOp(StoredRangeOp *stored_op, const UpdateFunc &updateFunc)
-	{
-		assert(stored_op->type() == OperationType::Delete);
-		auto begin_piece = piece_tree.find(stored_op->left->anchor);
-		auto end_piece = piece_tree.find(stored_op->right->anchor);
-		if (!stored_op->right->anchor.isReversed())
-			++end_piece; // include the closed end
-		for (; begin_piece != end_piece; ++begin_piece)
-			updateFunc(&*begin_piece, stored_op);
-		redoTags(stored_op);
-	}
-
-	static void redoTags(StoredRangeOp *stored_op)
-	{
-		auto left_it = RangeTree<4>::Iterator(stored_op->left);
-		auto right_it = RangeTree<4>::Iterator(stored_op->right);
-		bool has_across = false;
-		auto first_across = left_it;
-		auto last_across = right_it;
-		// find and update all acrossing tags
-		auto it = left_it;
-		for (++it; it != right_it; ++it)
-		{
-			RangeTag *tag = &*it;
-			if (tag->status == TagStatus::Undone || tag->status == TagStatus::UnUsed)
-				continue;
-			if ((tag->old == nullptr || *tag->old < *stored_op) && (*stored_op < *tag->cur))
-			{
-				has_across = true;
-				if (first_across == left_it)
-					first_across = it;
-				if (last_across != right_it && last_across != first_across)
-					last_across->old = stored_op;
-				last_across = it;
-			}
-		}
-
-		// update left and right tags
-		if (!has_across)
-		{
-			// case 1: newest operation
-			if (left_it->old.isGood() && right_it->old.isGood())
-				left_it->status = right_it->status = TagStatus::Active;
-			// case 2: fully covered by other operations
-			else
-			{
-				// assert below can be false when it has a common begin/end with other ops
-				// assert(left_it->old.isBad() && right_it->old.isBad());
-				// TODO: we can apply it instead of marking UnUsed
-				left_it->status = right_it->status = TagStatus::UnUsed;
-			}
-			return;
-		}
-		// case 3: update the `old` pointers of left and right tags
-		left_it->status = right_it->status = TagStatus::Active;
-		if (left_it->old.isBad())
-		{
-			StoredRangeOp *newest = first_across->old;
-			auto it = first_across;
-			for (--it; it != left_it; --it)
-			{
-				RangeTag *tag = &*it;
-				if (tag->status == TagStatus::Undone || tag->status == TagStatus::UnUsed)
-					continue;
-				if (tag->is_left && tag->cur == newest)
-					newest = tag->old;
-				else if (!tag->is_left && (newest == nullptr || *newest < *tag->cur) && (*tag->cur < *stored_op))
-				{
-					assert(tag->old == newest);
-					newest = tag->cur;
-				}
-			}
-			left_it->old = newest;
-		}
-
-		if (right_it->old.isBad())
-		{
-			StoredRangeOp *newest = last_across->old;
-			auto it = last_across;
-			for (++it; it != right_it; ++it)
-			{
-				RangeTag *tag = &*it;
-				if (tag->status == TagStatus::Undone || tag->status == TagStatus::UnUsed)
-					continue;
-				if (!tag->is_left && tag->cur == newest)
-					newest = tag->old;
-				else if (tag->is_left && (*tag->cur < *stored_op) && (newest == nullptr || *newest < *tag->cur))
-				{
-					assert(tag->old == newest);
-					newest = tag->cur;
-				}
-			}
-			right_it->old = newest;
-		}
-		first_across->old = last_across->old = stored_op;
-		assert(left_it->old.isGood() == right_it->old.isGood());
-	}
-
-	template <typename UpdateFunc>
-	std::vector<StoredRangeOp *> undoRangeOp(StoredRangeOp *stored_op, const UpdateFunc &updateFunc)
-	{
-		assert(stored_op->type() == OperationType::Delete);
-		auto begin_piece = piece_tree.find(stored_op->left->anchor);
-		StoredAnchor last_closed_end;
-		return undoTags(stored_op, [&](const StoredAnchor &anchor, StoredRangeOp *newest)
-		{
-			if (anchor.isReversed())
-			{
-				for (; begin_piece->seg != anchor.seg || begin_piece->seg_offset != anchor.segOffset(); ++begin_piece)
-					updateFunc(&*begin_piece, newest);
-			}
-			else
-			{
-				// Tags sharing a closed end still need processing, but share the same last piece.
-				while (last_closed_end != anchor)
-				{
-					last_closed_end = StoredAnchor(begin_piece->seg,
-						static_cast<int32_t>(begin_piece->seg_offset + begin_piece->len));
-					updateFunc(&*begin_piece, newest);
-					++begin_piece;
-				}
-			}
-		});
-	}
-
-	// Only deletion undo needs to visit the pieces between successive events.
-	template <typename Visit = std::nullptr_t>
-	static std::vector<StoredRangeOp *> undoTags(StoredRangeOp *stored_op, const Visit &visit = nullptr)
-	{
-		auto left_it = RangeTree<4>::Iterator(stored_op->left);
-		auto right_it = RangeTree<4>::Iterator(stored_op->right);
-
-		if (left_it->status == TagStatus::UnUsed || right_it->status == TagStatus::UnUsed)
-		{
-			left_it->status = right_it->status = TagStatus::Undone;
-			return {};
-		}
-		left_it->status = right_it->status = TagStatus::Undone;
-
-		// find all unused tags to update later
-		// unused range ops must be fully covered by another op, so we only need to check ops fully covered by this op
-		std::unordered_set<StoredRangeOp *> unused_ops;
-		std::vector<StoredRangeOp *> ops_covered;
-		StoredRangeOp *newest = left_it->old;
-		auto it = left_it;
-		for (++it;; ++it)
-		{
-			if constexpr (!std::is_same_v<Visit, std::nullptr_t>)
-				visit(it->anchor, newest);
-			if (it == right_it)
-				break;
-			// update tags
-			RangeTag *tag = &*it;
-			if (tag->status == TagStatus::Undone)
-				continue;
-			if (tag->status == TagStatus::UnUsed && *stored_op < *tag->cur)
-				continue;
-			if (tag->status == TagStatus::Active && tag->old != nullptr && *stored_op < *tag->old)
-				continue;
-			if (tag->old == stored_op)
-			{
-				tag->old = newest;
-			}
-			else if (tag->is_left)
-			{
-				if (tag->status == TagStatus::UnUsed)
-				{
-					unused_ops.insert(tag->cur);
-					if (newest == nullptr || *newest < *tag->cur)
-						tag->old = newest;
-					// an op with left and right tags both older than newest can still be newer than newest in middle
-					// so all unused tags should be recorded
-					else
-						tag->old.setBad();
-					continue;
-				}
-				else if (newest == nullptr || *newest < *tag->cur)
-				{
-					assert(tag->old == newest);
-					newest = tag->cur;
-				}
-			}
-			else if (!tag->is_left)
-			{
-				if (tag->status == TagStatus::UnUsed)
-				{
-					if (unused_ops.find(tag->cur) != unused_ops.end())
-					{
-						ops_covered.push_back(tag->cur);
-						if (newest == nullptr || *newest < *tag->cur)
-							tag->old = newest;
-						else
-							tag->old.setBad();
-					}
-				}
-				else if (tag->cur == newest)
-					newest = tag->old;
-			}
-		}
-
-		// covered ops must be done from newest to oldest, as redoing older op can affect the `old` tag
-		std::sort(ops_covered.begin(), ops_covered.end(),
-				  [](StoredRangeOp *a, StoredRangeOp *b)
-		{
-			return *b < *a;
-		});
-		return ops_covered;
+		redoDel(target->undo_del.get(), patch);
 	}
 
 	Replica *getReplica(const ReplicaID &id)
@@ -818,15 +566,13 @@ protected:
 		if (replica_it == replicas.end())
 			return StoredAnchor();
 
-		auto replica = replica_it;
-		auto *seg_ptr = replica->findOperation(anchor.stamp);
-		if (!seg_ptr || (seg_ptr->type() != OperationType::Insert &&
-						 seg_ptr->type() != OperationType::ParagraphHead &&
-						 seg_ptr->type() != OperationType::InlineObject))
+		auto *op = replica_it->findOperation(anchor.stamp);
+		if (!op)
 			return StoredAnchor();
-
-		StoredContent *seg = static_cast<StoredContent *>(seg_ptr);
-		if (anchor.offset == 0 || seg->size < std::abs(anchor.offset))
+		auto *seg = op->type() == OperationType::Insert
+						? static_cast<StoredContent *>(op)
+						: dynamic_cast<StoredContent *>(op);
+		if (!seg || anchor.offset == 0 || anchor.offset < -seg->size || anchor.offset > seg->size)
 			return StoredAnchor();
 
 		return StoredAnchor(seg, anchor.offset);

@@ -288,7 +288,8 @@ TEST(PlainTextTest, UndoRangeVisitsEachPieceOnceAtSharedClosedEnd)
 {
 	struct Probe : TextCRDT<char>
 	{
-		using TextCRDT<char>::undoRangeOp;
+		using TextCRDT<char>::deletions;
+		using TextCRDT<char>::DeletionUpdater;
 	} doc;
 	ASSERT_TRUE(doc.insert(Insertion<char>(doc.id(), 2, doc.insertAnchor(0), "abcd")));
 	// Both inner deletions end after 'b'. Undoing the outer one restores [a][b][cd].
@@ -304,9 +305,13 @@ TEST(PlainTextTest, UndoRangeVisitsEachPieceOnceAtSharedClosedEnd)
 	ASSERT_EQ(target->stamp, outer.stamp);
 	using Visit = std::pair<uint32_t, uint32_t>; // segment offset, restored deletion stamp
 	std::vector<Visit> visits;
-	doc.undoRangeOp(target, [&](Piece<char> *piece, StoredRangeOp *newest)
+	Probe::DeletionUpdater updater(doc.begin(), static_cast<StoredDeletion *>(target), nullptr);
+	doc.deletions.undoRangeOp(target, [&](const StoredAnchor &end, StoredRangeOp *newest)
 	{
-		visits.emplace_back(piece->seg_offset, newest ? newest->stamp : 0);
+		auto start = updater.piece;
+		updater(end, newest);
+		for (; start != updater.piece; ++start)
+			visits.emplace_back(start->seg_offset, start->tombStone ? start->tombStone->stamp : 0);
 	});
 	const std::vector<Visit> expected{{0, ab.stamp}, {1, b.stamp}, {2, 0}};
 	EXPECT_EQ(visits, expected);
@@ -998,4 +1003,231 @@ TEST(ReplicaStorageTest, SparseStampsSupportAnchorsDiffAndUndo)
 	EXPECT_EQ(copy.toString(), doc.toString());
 	EXPECT_TRUE(doc.diff(copy.frontline()).empty());
 	EXPECT_TRUE(copy.diff(doc.frontline()).empty());
+}
+
+TEST(ViewPatchTest, NestedGroupAndHistoryPublishOneFinalView)
+{
+	PlainText<> doc;
+	doc.insert(0, "abcdef");
+	std::vector<ViewPatch> events;
+	std::string mirror = doc.toString();
+	PlainText<> peer(doc.origin());
+	peer.apply(doc.diff());
+	size_t batches = 0;
+	doc.onLocalChange([&](const auto &ops)
+	{
+		++batches;
+		EXPECT_EQ(ops.size(), 3u);
+		peer.apply(ops);
+		EXPECT_EQ(peer.toString(), doc.toString());
+	});
+	doc.onChange([&](const ViewPatch &patch)
+	{
+		events.push_back(patch);
+		for (auto it = patch.splices.rbegin(); it != patch.splices.rend(); ++it)
+			mirror.replace(it->offset, it->removed, doc.slice(it->newOffset, it->newOffset + it->inserted));
+		EXPECT_EQ(mirror, doc.toString());
+	});
+	doc.beginGroup();
+	doc.del(1, 3);
+	doc.beginGroup();
+	doc.insert(1, "XYZ");
+	doc.endGroup();
+	doc.insert(5, "!");
+	EXPECT_TRUE(events.empty());
+	doc.endGroup();
+	ASSERT_EQ(events.size(), 1u);
+	EXPECT_EQ(events[0].splices, (std::vector<ViewPatch::Splice>{{1, 2, 3, 1}, {4, 0, 1, 5}}));
+	doc.undo();
+	EXPECT_EQ(mirror, "abcdef");
+	doc.redo();
+	EXPECT_EQ(mirror, "aXYZd!ef");
+	EXPECT_EQ(events.size(), 3u);
+	EXPECT_EQ(batches, 3u);
+}
+
+TEST(ViewPatchTest, DeletionSkipsNewerInsertionAndHiddenHistory)
+{
+	PlainText<> doc;
+	doc.insert(0, "abcd");
+	auto gap = doc.toAnchor(2);
+	Deletion outer(generateReplicaID(), 20, doc.toClosedRange(0, 4));
+	Deletion inner(generateReplicaID(), 10, doc.toClosedRange(1, 2));
+	doc.apply(Insertion<char>(generateReplicaID(), 30, gap, "X"));
+	std::vector<ViewPatch> events;
+	doc.onChange([&](const auto &p) { events.push_back(p); });
+	doc.onLocalChange([](const auto &) { FAIL() << "remote echo"; });
+	ASSERT_TRUE(doc.apply(outer));
+	ASSERT_TRUE(doc.apply(inner));
+	ASSERT_FALSE(doc.apply(inner));
+	ASSERT_EQ(events.size(), 1u);
+	EXPECT_EQ(events[0].splices, (std::vector<ViewPatch::Splice>{{0, 2, 0, 0}, {3, 2, 0, 1}}));
+	ASSERT_TRUE(doc.apply(UndoOperation(outer.replica, 31, {outer.replica, 20})));
+	EXPECT_EQ(doc.toString(), "aXcd");
+	ASSERT_EQ(events.size(), 2u);
+	EXPECT_EQ(events[1].splices, (std::vector<ViewPatch::Splice>{{0, 0, 1, 0}, {1, 0, 2, 2}}));
+	ASSERT_TRUE(doc.apply(RedoOperation(outer.replica, 32, {outer.replica, 20})));
+	ASSERT_EQ(events.size(), 3u);
+	EXPECT_EQ(events[2].splices, (std::vector<ViewPatch::Splice>{{0, 1, 0, 0}, {2, 2, 0, 1}}));
+}
+
+TEST(ViewPatchTest, StyleWinnersAndRemoteBatch)
+{
+	RichText<int, char16_t> doc;
+	doc.insert(0, u"abcdef");
+	auto first = doc.format(0, 1, 6, 5);
+	doc.format(0, 2, 4, 7);
+	std::vector<ViewPatch> events;
+	doc.onChange([&](const auto &p) { events.push_back(p); });
+	doc.undoSpecific({doc.replicaID(), static_cast<uint32_t>(first)});
+	ASSERT_EQ(events.size(), 1u);
+	EXPECT_EQ(events.back().styles, (std::vector<ViewPatch::StyleRange>{{0, 1, 2}, {0, 4, 6}}));
+	doc.beginGroup();
+	doc.clearStyle(0, 2, 4);
+	doc.insertObject(0, "picture");
+	doc.insertParagraphHead(0);
+	doc.endGroup();
+	ASSERT_EQ(events.size(), 2u);
+	EXPECT_EQ(events.back().styles, (std::vector<ViewPatch::StyleRange>{{0, 4, 6}}));
+	EXPECT_EQ(events.back().splices, (std::vector<ViewPatch::Splice>{{0, 0, 2, 0}}));
+	RichText<int, char16_t> peer(doc.origin());
+	peer.onChange([&](const ViewPatch &p)
+	{
+		events.push_back(p);
+		EXPECT_EQ(peer.toString(), doc.toString());
+		EXPECT_EQ(p.splices, (std::vector<ViewPatch::Splice>{{0, 0, 8, 0}}));
+	});
+	peer.apply(doc.diff());
+	peer.apply(doc.diff());
+	EXPECT_EQ(events.size(), 3u);
+}
+
+TEST(ViewPatchTest, LocalOperationsWithoutVisibleEffect)
+{
+	PlainText<> doc;
+	doc.insert(0, "abc");
+	auto range = doc.toClosedRange(0, 3);
+	doc.del(range);
+	size_t local = 0;
+	doc.onLocalChange([&](const auto &ops) { local += ops.size(); });
+	doc.onChange([](const auto &) { FAIL() << "no visible change"; });
+	EXPECT_NE(doc.del(range), 0u);
+	doc.undo();
+	doc.redo();
+	EXPECT_EQ(doc.insert(0, ""), 0u);
+	EXPECT_EQ(local, 3u);
+	doc.onChange({});
+	doc.insert(0, "x");
+	EXPECT_EQ(local, 4u);
+}
+
+TEST(ViewPatchTest, ComposedSplicesReconstructEachBatch)
+{
+	std::mt19937 random(381);
+	PlainText<> doc;
+	std::string mirror;
+	doc.onChange([&](const ViewPatch &patch)
+	{
+		auto final = doc.toString();
+		for (auto it = patch.splices.rbegin(); it != patch.splices.rend(); ++it)
+		{
+			ASSERT_LE(it->offset + it->removed, mirror.size());
+			ASSERT_LE(it->newOffset + it->inserted, final.size());
+			mirror.replace(it->offset, it->removed, final, it->newOffset, it->inserted);
+		}
+	});
+	for (int i = 0; i < 50; ++i)
+	{
+		doc.beginGroup();
+		for (int j = 0; j < 12; ++j)
+		{
+			size_t pos = random() % (doc.size() + 1);
+			if (pos == doc.size() || random() % 2)
+				doc.insert(pos, std::string(1 + random() % 5, 'a' + random() % 26));
+			else
+				doc.del(pos, pos + 1 + random() % (doc.size() - pos));
+		}
+		doc.endGroup();
+		ASSERT_EQ(mirror, doc.toString());
+		doc.undo();
+		ASSERT_EQ(mirror, doc.toString());
+		doc.redo();
+		ASSERT_EQ(mirror, doc.toString());
+	}
+}
+
+TEST(ViewPatchTest, FullyCoveredHistoryDoesNotPublishTemporaryRestoration)
+{
+	PlainText<> doc;
+	doc.insert(0, "abcdef");
+	auto range = doc.toClosedRange(0, 6);
+	Deletion outer(generateReplicaID(), 20, range);
+	Deletion older(generateReplicaID(), 10, range);
+	doc.apply(outer);
+	size_t count = 0;
+	doc.onChange([&](const ViewPatch &patch)
+	{
+		++count;
+		doc.onChange({});
+		EXPECT_EQ(patch.splices, (std::vector<ViewPatch::Splice>{{0, 0, 6, 0}}));
+	});
+	doc.apply(older);
+	doc.apply(UndoOperation(outer.replica, 21, {outer.replica, 20}));
+	EXPECT_EQ(count, 0u);
+	doc.apply(UndoOperation(older.replica, 22, {older.replica, 10}));
+	doc.undo();
+	EXPECT_EQ(count, 1u);
+}
+
+TEST(CRDTDispatchTest, PlainTextRejectsExtensionsWithoutRecordingThem)
+{
+	struct PlainDocument : TextCRDT<char> {} doc;
+	ASSERT_TRUE(doc.apply(Insertion<char>(doc.id(), doc.stamp(), doc.insertAnchor(0), "abc")));
+	const auto before = doc.frontline();
+	const auto stamp = doc.stamp();
+	const FormatRange range(doc.reversedAnchor(0), doc.reversedAnchor(2));
+	EXPECT_FALSE(doc.apply(Formatting<int>(doc.id(), stamp, 0, range, 1)));
+	EXPECT_FALSE(doc.apply(ParagraphHeadInsert(doc.id(), stamp, doc.insertAnchor(1))));
+	EXPECT_FALSE(doc.apply(InlineObjectInsert(doc.id(), stamp, doc.insertAnchor(1), "image")));
+	EXPECT_TRUE(doc.diff(before).empty());
+	EXPECT_EQ(doc.stamp(), stamp);
+	EXPECT_EQ(doc.toString(), "abc");
+}
+
+TEST(CRDTDispatchTest, RichDocumentPreservesExtensionsThroughBaseReference)
+{
+	struct RichDocument : RichTextCRDT<int> {} doc;
+	TextCRDT<char> &base = doc;
+	const auto id = base.id();
+	ASSERT_TRUE(base.apply(Insertion<char>(id, base.stamp(), base.insertAnchor(0), "abc")));
+	const FormatRange range(base.reversedAnchor(0), base.reversedAnchor(2));
+	const auto style = base.stamp();
+	ASSERT_FALSE(base.apply(Formatting<double>(id, style, 0, range, 1.5)));
+	ASSERT_TRUE(base.apply(Formatting<int>(id, style, 0, range, 7)));
+	ASSERT_TRUE(base.undo(UndoOperation(id, base.stamp(), {id, style})));
+	EXPECT_FALSE(doc.explicitStyle(0, 1));
+	ASSERT_TRUE(base.redo(RedoOperation(id, base.stamp(), {id, style})));
+	EXPECT_EQ(doc.explicitStyle(0, 1), 7);
+
+	const auto head = base.stamp();
+	ASSERT_TRUE(base.apply(ParagraphHeadInsert(id, head, base.insertAnchor(0))));
+	const auto image = base.stamp();
+	ASSERT_TRUE(base.apply(InlineObjectInsert(id, image, base.insertAnchor(1), "img")));
+	for (auto stamp : {head, image})
+	{
+		ASSERT_TRUE(base.undo(UndoOperation(id, base.stamp(), {id, stamp})));
+		EXPECT_EQ(base.size(), 4u);
+		ASSERT_TRUE(base.redo(RedoOperation(id, base.stamp(), {id, stamp})));
+		EXPECT_EQ(base.size(), 5u);
+	}
+
+	auto ops = base.diff({});
+	ASSERT_EQ(ops.size(), 10u);
+	RichTextCRDT<int> peer(base.origin());
+	TextCRDT<char> &receiver = peer;
+	receiver.apply(ops);
+	EXPECT_EQ(peer.toString(), doc.toString());
+	EXPECT_EQ(peer.explicitStyle(0, 2), 7);
+	EXPECT_TRUE(peer.diff(doc.frontline()).empty());
+	EXPECT_TRUE(doc.diff(peer.frontline()).empty());
 }

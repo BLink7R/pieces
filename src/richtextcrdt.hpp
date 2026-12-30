@@ -16,10 +16,11 @@ private:
 	static_assert(std::is_copy_constructible_v<Value>, "Style values must be copy constructible");
 	std::unordered_map<StyleKey, std::unique_ptr<RangeTree<4>>> styles;
 
-	static void refreshFormatRange(const RangeTree<4> &tree, StoredRangeOp *target)
+	void refreshFormatRange(const RangeTree<4> &tree, StoredRangeOp *target, ViewPatch *patch)
 	{
 		auto it = RangeTree<4>::Iterator(target->left);
 		StoredRangeOp *winner = tree.winnerBefore(it);
+		const StoredAnchor *dirty = nullptr;
 		for (;; ++it)
 		{
 			if (it->status == TagStatus::Active)
@@ -37,20 +38,49 @@ private:
 					winner = it->old;
 				}
 			}
+			// Resolve only the boundaries of contiguous changed spans. Equal
+			// positions and hidden spans collapse when mapped to visible offsets.
+			if (patch)
+			{
+				const bool changed = it->winner != winner && &*it != target->right;
+				if (changed && !dirty)
+					dirty = &it->anchor;
+				else if (!changed && dirty)
+				{
+					patch->invalidate(target->styleType(), Base::piece_tree.visibleOffset(*dirty),
+									  Base::piece_tree.visibleOffset(it->anchor));
+					dirty = nullptr;
+				}
+			}
 			it->winner = winner;
 			if (&*it == target->right)
 				break;
 		}
 	}
 
-	void redoFormat(const RangeTree<4> &tree, StoredRangeOp *target, size_t left_offset, size_t right_offset)
+	void redoFormat(RangeTree<4> &tree, StoredRangeOp *target, size_t left_offset, size_t right_offset, ViewPatch *patch)
 	{
 		assert(target->left->status == TagStatus::Undone && target->right->status == TagStatus::Undone);
 		// Read the inside of each boundary while the target is still inactive.
-		Base::seedOld(target->left, tree.winnerAt(left_offset, Base::piece_tree, true));
-		Base::seedOld(target->right, tree.winnerAt(right_offset, Base::piece_tree, false));
-		Base::redoTags(target);
-		refreshFormatRange(tree, target);
+		tree.seedOld(target->left, tree.winnerAt(left_offset, Base::piece_tree, true));
+		tree.seedOld(target->right, tree.winnerAt(right_offset, Base::piece_tree, false));
+		tree.redoRangeOp(target);
+		refreshFormatRange(tree, target, patch);
+	}
+
+	void redoFormat(StoredRangeOp *op, ViewPatch *patch)
+	{
+		// Text edits since undo may have moved both anchors.
+		redoFormat(*styles.at(op->styleType()), op, Base::piece_tree.historyOffset(op->left->anchor),
+				   Base::piece_tree.historyOffset(op->right->anchor), patch);
+	}
+
+	void undoFormat(StoredRangeOp *op, ViewPatch *patch)
+	{
+		auto &tree = *styles.at(op->styleType());
+		for (auto *covered : tree.undoRangeOp(op))
+			tree.redoRangeOp(covered);
+		refreshFormatRange(tree, op, patch);
 	}
 
 protected:
@@ -59,43 +89,54 @@ protected:
 		return styles;
 	}
 
-	bool applyFormatOp(const Operation &op) override
+	std::unique_ptr<Operation> exportOp(const StoredOperation &op) const override
 	{
-		const auto *format_op = dynamic_cast<const Formatting<Value> *>(&op);
-		return format_op != nullptr && format(*format_op);
-	}
-
-	std::unique_ptr<Operation> exportFormatOp(const StoredRangeOp &op) const override
-	{
-		const auto &stored = static_cast<const StoredFormat<Value> &>(op);
-		return std::make_unique<Formatting<Value>>(stored.replica->id, stored.stamp,
-			stored.key, FormatRange(stored.left->anchor.toAnchor(), stored.right->anchor.toAnchor()), stored.value);
-	}
-
-	void redoRangeFormat(StoredRangeOp *op) override
-	{
-		// Text edits since undo may have moved both anchors.
-		redoFormat(*styles.at(op->styleType()), op, Base::piece_tree.historyOffset(op->left->anchor),
-				   Base::piece_tree.historyOffset(op->right->anchor));
-	}
-
-	void undoRangeFormat(StoredRangeOp *op) override
-	{
-		for (auto *covered : Base::undoTags(op))
-			Base::redoTags(covered);
-		refreshFormatRange(*styles.at(op->styleType()), op);
-	}
-
-	bool applyObjectInsertOp(const Operation &op) override
-	{
-		switch (op.type)
+		const auto &id = op.replica->id;
+		switch (op.type())
 		{
 		case OperationType::ParagraphHead:
-			return insertParagraphHead(static_cast<const ParagraphHeadInsert &>(op));
+			return std::make_unique<ParagraphHeadInsert>(id, op.stamp, static_cast<const StoredContent &>(op).anchor.toAnchor());
 		case OperationType::InlineObject:
-			return insertInlineObject(static_cast<const InlineObjectInsert &>(op));
+		{
+			const auto &obj = static_cast<const StoredInlineObject<CharT> &>(op);
+			return std::make_unique<InlineObjectInsert>(id, op.stamp, obj.anchor.toAnchor(), obj.id);
+		}
+		case OperationType::RangeFormat:
+		{
+			const auto &stored = static_cast<const StoredFormat<Value> &>(op);
+			return std::make_unique<Formatting<Value>>(id, op.stamp, stored.key,
+													   FormatRange(stored.left->anchor.toAnchor(), stored.right->anchor.toAnchor()), stored.value);
+		}
 		default:
-			return false;
+			return Base::exportOp(op);
+		}
+	}
+
+	void redoOp(UndoRedoableOp *target, ViewPatch *patch) override
+	{
+		switch (target->type())
+		{
+		case OperationType::ParagraphHead:
+		case OperationType::InlineObject:
+			return Base::redoInsertion(static_cast<StoredContent *>(target), patch);
+		case OperationType::RangeFormat:
+			return redoFormat(static_cast<StoredRangeOp *>(target), patch);
+		default:
+			return Base::redoOp(target, patch);
+		}
+	}
+
+	void undoOp(UndoRedoableOp *target, ViewPatch *patch) override
+	{
+		switch (target->type())
+		{
+		case OperationType::ParagraphHead:
+		case OperationType::InlineObject:
+			return Base::undoInsertion(static_cast<StoredContent *>(target), patch);
+		case OperationType::RangeFormat:
+			return undoFormat(static_cast<StoredRangeOp *>(target), patch);
+		default:
+			return Base::undoOp(target, patch);
 		}
 	}
 
@@ -108,19 +149,38 @@ public:
 	{
 	}
 
+	using Base::apply; // Keep the batch overload visible.
+
+	bool apply(const Operation &op, ViewPatch *patch = nullptr) override
+	{
+		switch (op.type)
+		{
+		case OperationType::ParagraphHead:
+			return insertParagraphHead(static_cast<const ParagraphHeadInsert &>(op), patch);
+		case OperationType::InlineObject:
+			return insertInlineObject(static_cast<const InlineObjectInsert &>(op), patch);
+		case OperationType::RangeFormat:
+		{
+			const auto *format_op = dynamic_cast<const Formatting<Value> *>(&op);
+			return format_op && format(*format_op, patch);
+		}
+		default:
+			return Base::apply(op, patch);
+		}
+	}
 
 	// insert an atomic size-1 paragraph head (describes paragraph attributes)
-	bool insertParagraphHead(const ParagraphHeadInsert &op)
+	bool insertParagraphHead(const ParagraphHeadInsert &op, ViewPatch *patch = nullptr)
 	{
-		return Base::template insertContent<StoredParagraphHead<CharT>>(op.replica, op.stamp, op.anchor);
+		return Base::template insertContent<StoredParagraphHead<CharT>>(op.replica, op.stamp, op.anchor, patch);
 	}
 
 	// insert an atomic size-1 inline object (image/shape/table/...)
-	bool insertInlineObject(const InlineObjectInsert &op)
+	bool insertInlineObject(const InlineObjectInsert &op, ViewPatch *patch = nullptr)
 	{
 		if (op.id.empty())
 			return false; // no-op
-		return Base::template insertContent<StoredInlineObject<CharT>>(op.replica, op.stamp, op.anchor, op.id);
+		return Base::template insertContent<StoredInlineObject<CharT>>(op.replica, op.stamp, op.anchor, patch, op.id);
 	}
 
 	std::optional<Value> explicitStyle(StyleKey key, size_t offset) const
@@ -140,7 +200,7 @@ public:
 		return static_cast<const StoredFormat<Value> *>(op)->value;
 	}
 
-	bool format(const Formatting<Value> &op)
+	bool format(const Formatting<Value> &op, ViewPatch *patch = nullptr)
 	{
 		if (!op.range.begin.isReversed() || !op.range.end.isReversed())
 			return false;
@@ -160,7 +220,7 @@ public:
 		auto &tree = styles[op.key];
 		if (!tree)
 			tree = std::make_unique<RangeTree<4>>();
-		auto [left_it, right_it] = tree->applyFormat(
+		auto [left_it, right_it] = tree->apply(
 			RangeTag(true, begin, stored_op), RangeTag(false, end, stored_op), Base::piece_tree,
 			left_offset, right_offset);
 		stored_op->left = &*left_it;
@@ -168,7 +228,7 @@ public:
 		left_it->winner = tree->winnerBefore(left_it);
 		right_it->winner = tree->winnerBefore(right_it);
 
-		redoFormat(*tree, stored_op, left_offset, right_offset);
+		redoFormat(*tree, stored_op, left_offset, right_offset, patch);
 		return true;
 	}
 };

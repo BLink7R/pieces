@@ -383,6 +383,15 @@ public:
 		return it.position().total + (anchor.segOffset() - it->seg_offset);
 	}
 
+	size_t visibleOffset(const StoredAnchor &anchor) const
+	{
+		Iterator it = find(anchor);
+		// All positions inside a hidden piece map to the same visible gap.
+		if (it->isRemoved())
+			return it.position().visible;
+		return it.position().visible + (anchor.segOffset() - it->seg_offset);
+	}
+
 	Iterator insert(StoredContent *segment)
 	{
 		StoredAnchor anchor = segment->anchor;
@@ -447,6 +456,17 @@ public:
 		else
 			static_cast<Segment<CharT> *>(segment)->insertPiece(&*piece_it);
 		return piece_it;
+	}
+
+	// Ensure a piece boundary at the anchor and return its history offset.
+	size_t splitAt(const StoredAnchor &anchor)
+	{
+		auto it = find(anchor);
+		const auto offset = anchor.segOffset() - it->seg_offset;
+		const auto history_offset = it.position().total + offset;
+		if (offset > 0 && offset < it->len)
+			split(it, offset);
+		return history_offset;
 	}
 
 	// return the right part

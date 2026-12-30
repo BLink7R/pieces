@@ -419,6 +419,29 @@ TEST(FormatInsertionTest, FormattingDoesNotSplitPieces)
 	EXPECT_EQ(doc.explicitStyle(1, 1), 7);
 }
 
+TEST(FormatInsertionTest, OnlyDeletionSplitsAtRangeBoundaries)
+{
+	FormatProbe doc;
+	ASSERT_TRUE(doc.insert(Insertion<char>(doc.id(), doc.stamp(), doc.insertAnchor(0), "abcdef")));
+	const auto pieces = doc.pieceCount();
+	const OperationID style{doc.id(), doc.stamp()};
+	ASSERT_TRUE(doc.paint(1, 1, 5, 7));
+	ASSERT_TRUE(doc.undo(UndoOperation(doc.id(), doc.stamp(), style)));
+	ASSERT_TRUE(doc.redo(RedoOperation(doc.id(), doc.stamp(), style)));
+	EXPECT_EQ(doc.pieceCount(), pieces);
+
+	const OperationID deletion{doc.id(), doc.stamp()};
+	ASSERT_TRUE(doc.del(Deletion(doc.id(), deletion.stamp, doc.reversedAnchor(2), doc.anchor(4))));
+	EXPECT_EQ(doc.pieceCount(), pieces + 2);
+	EXPECT_EQ(doc.toString(), "abef");
+	EXPECT_EQ(doc.explicitStyle(1, 2), 7);
+	ASSERT_TRUE(doc.undo(UndoOperation(doc.id(), doc.stamp(), deletion)));
+	EXPECT_EQ(doc.toString(), "abcdef");
+	ASSERT_TRUE(doc.redo(RedoOperation(doc.id(), doc.stamp(), deletion)));
+	EXPECT_EQ(doc.pieceCount(), pieces + 2);
+	EXPECT_EQ(doc.toString(), "abef");
+}
+
 TEST(FormatInsertionTest, WinnerTracksCoincidentEndpointsAcrossUndo)
 {
 	FormatProbe doc;

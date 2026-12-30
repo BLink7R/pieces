@@ -48,10 +48,11 @@ template <typename CharT>
 size_t PlainText<CharT>::insert(const Anchor &anchor, const String &text)
 {
 	Insertion<CharT> op(doc.id(), doc.stamp(), anchor, text);
-	if (!doc.insert(op))
+	if (!applyLocal(doc, op))
 		return 0;
 	undo_stack.push(op.stamp);
 	redo_stack = {};
+	notify();
 	return op.stamp;
 }
 
@@ -65,10 +66,11 @@ template <typename CharT>
 size_t PlainText<CharT>::del(const ClosedRange &range)
 {
 	Deletion op(doc.id(), doc.stamp(), range.begin, range.end);
-	if (!doc.del(op))
+	if (!applyLocal(doc, op))
 		return 0;
 	undo_stack.push(op.stamp);
 	redo_stack = {};
+	notify();
 	return op.stamp;
 }
 
@@ -103,6 +105,7 @@ size_t PlainText<CharT>::toOffset(const Anchor &anchor) const
 template <typename CharT>
 void PlainText<CharT>::beginGroup()
 {
+	beginBatch();
 	undo_stack.push(kGroupStart);
 }
 
@@ -110,6 +113,7 @@ template <typename CharT>
 void PlainText<CharT>::endGroup()
 {
 	undo_stack.push(kGroupEnd);
+	endBatch();
 }
 
 template <typename CharT>
@@ -149,7 +153,7 @@ void PlainText<CharT>::undo()
 			else
 			{
 				UndoOperation op(doc.id(), doc.stamp(), OperationID{doc.id(), item});
-				doc.undo(op);
+				applyLocal(doc, op);
 				redo_stack.push(item);
 			}
 		}
@@ -163,9 +167,10 @@ void PlainText<CharT>::undo()
 	else
 	{
 		UndoOperation op(doc.id(), doc.stamp(), OperationID{doc.id(), target});
-		doc.undo(op);
+		applyLocal(doc, op);
 		redo_stack.push(target);
 	}
+	notify();
 }
 
 template <typename CharT>
@@ -199,7 +204,7 @@ void PlainText<CharT>::redo()
 			else
 			{
 				RedoOperation op(doc.id(), doc.stamp(), OperationID{doc.id(), item});
-				doc.redo(op);
+				applyLocal(doc, op);
 				undo_stack.push(item);
 			}
 		}
@@ -211,19 +216,21 @@ void PlainText<CharT>::redo()
 	else
 	{
 		RedoOperation op(doc.id(), doc.stamp(), OperationID{doc.id(), target});
-		doc.redo(op);
+		applyLocal(doc, op);
 		undo_stack.push(target);
 	}
+	notify();
 }
 
 template <typename CharT>
 size_t PlainText<CharT>::undoSpecific(OperationID opID)
 {
 	UndoOperation op(doc.id(), doc.stamp(), opID);
-	if (!doc.undo(op))
+	if (!applyLocal(doc, op))
 		return 0;
 	undo_stack.push(op.stamp);
 	redo_stack = {};
+	notify();
 	return op.stamp;
 }
 
@@ -231,10 +238,11 @@ template <typename CharT>
 size_t PlainText<CharT>::redoSpecific(OperationID opID)
 {
 	RedoOperation op(doc.id(), doc.stamp(), opID);
-	if (!doc.redo(op))
+	if (!applyLocal(doc, op))
 		return 0;
 	undo_stack.push(op.stamp);
 	redo_stack = {};
+	notify();
 	return op.stamp;
 }
 
@@ -247,13 +255,16 @@ ReplicaID PlainText<CharT>::origin() const { return doc.origin(); }
 template <typename CharT>
 bool PlainText<CharT>::apply(const Operation &op)
 {
-	return doc.apply(op);
+	bool accepted = doc.apply(op, patch());
+	notify();
+	return accepted;
 }
 
 template <typename CharT>
 void PlainText<CharT>::apply(const std::vector<std::unique_ptr<Operation>> &ops)
 {
-	doc.apply(ops);
+	doc.apply(ops, patch());
+	notify();
 }
 
 template <typename CharT>

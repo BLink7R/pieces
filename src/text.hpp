@@ -12,7 +12,7 @@
 
 // TODO: check index is valid
 template <typename CharT = char>
-class PlainText
+class PlainText : public TextNotifications
 {
 private:
 	TextCRDT<CharT> doc;
@@ -74,8 +74,6 @@ public:
 	size_t undoSpecific(OperationID opID);
 	size_t redoSpecific(OperationID opID);
 
-	// notifiers
-
 	// remote operations
 	ReplicaID replicaID() const;
 	ReplicaID origin() const;
@@ -86,7 +84,7 @@ public:
 };
 
 template <typename Value, typename CharT = char>
-class RichText
+class RichText : public TextNotifications
 {
 private:
 	RichTextCRDT<Value, CharT> doc;
@@ -159,8 +157,6 @@ public:
 	size_t undoSpecific(OperationID opID);
 	size_t redoSpecific(OperationID opID);
 
-	// notifiers
-
 	// remote operations
 	ReplicaID replicaID() const;
 	ReplicaID origin() const;
@@ -222,10 +218,11 @@ template <typename Value, typename CharT>
 size_t RichText<Value, CharT>::insert(const Anchor &anchor, const String &text)
 {
 	Insertion<CharT> op(doc.id(), doc.stamp(), anchor, text);
-	if (!doc.insert(op))
+	if (!applyLocal(doc, op))
 		return 0;
 	undo_stack.push(op.stamp);
 	redo_stack = {};
+	notify();
 	return op.stamp;
 }
 
@@ -240,10 +237,11 @@ template <typename Value, typename CharT>
 size_t RichText<Value, CharT>::insertObject(const Anchor &anchor, const std::string &object_id)
 {
 	InlineObjectInsert op(doc.id(), doc.stamp(), anchor, object_id);
-	if (!doc.insertInlineObject(op))
+	if (!applyLocal(doc, op))
 		return 0;
 	undo_stack.push(op.stamp);
 	redo_stack = {};
+	notify();
 	return op.stamp;
 }
 
@@ -258,10 +256,11 @@ template <typename Value, typename CharT>
 size_t RichText<Value, CharT>::insertParagraphHead(const Anchor &anchor)
 {
 	ParagraphHeadInsert op(doc.id(), doc.stamp(), anchor);
-	if (!doc.insertParagraphHead(op))
+	if (!applyLocal(doc, op))
 		return 0;
 	undo_stack.push(op.stamp);
 	redo_stack = {};
+	notify();
 	return op.stamp;
 }
 
@@ -275,10 +274,11 @@ template <typename Value, typename CharT>
 size_t RichText<Value, CharT>::del(const ClosedRange &range)
 {
 	Deletion op(doc.id(), doc.stamp(), range.begin, range.end);
-	if (!doc.del(op))
+	if (!applyLocal(doc, op))
 		return 0;
 	undo_stack.push(op.stamp);
 	redo_stack = {};
+	notify();
 	return op.stamp;
 }
 
@@ -296,10 +296,11 @@ template <typename Value, typename CharT>
 size_t RichText<Value, CharT>::format(StyleKey key, const FormatRange &range, const Value &value)
 {
 	Formatting<Value> op(doc.id(), doc.stamp(), key, range, value);
-	if (!doc.format(op))
+	if (!applyLocal(doc, op))
 		return 0;
 	undo_stack.push(op.stamp);
 	redo_stack = {};
+	notify();
 	return op.stamp;
 }
 
@@ -317,10 +318,11 @@ template <typename Value, typename CharT>
 size_t RichText<Value, CharT>::clearStyle(StyleKey key, const FormatRange &range)
 {
 	Formatting<Value> op(doc.id(), doc.stamp(), key, range, std::nullopt);
-	if (!doc.format(op))
+	if (!applyLocal(doc, op))
 		return 0;
 	undo_stack.push(op.stamp);
 	redo_stack = {};
+	notify();
 	return op.stamp;
 }
 
@@ -361,6 +363,7 @@ size_t RichText<Value, CharT>::toOffset(const Anchor &anchor) const
 template <typename Value, typename CharT>
 void RichText<Value, CharT>::beginGroup()
 {
+	beginBatch();
 	undo_stack.push(kGroupStart);
 }
 
@@ -368,6 +371,7 @@ template <typename Value, typename CharT>
 void RichText<Value, CharT>::endGroup()
 {
 	undo_stack.push(kGroupEnd);
+	endBatch();
 }
 
 template <typename Value, typename CharT>
@@ -413,7 +417,7 @@ void RichText<Value, CharT>::undo()
 			else
 			{
 				UndoOperation op(doc.id(), doc.stamp(), OperationID{doc.id(), item});
-				doc.undo(op);
+				applyLocal(doc, op);
 				redo_stack.push(item);
 			}
 		}
@@ -426,9 +430,10 @@ void RichText<Value, CharT>::undo()
 	else
 	{
 		UndoOperation op(doc.id(), doc.stamp(), OperationID{doc.id(), target});
-		if (doc.undo(op))
+		if (applyLocal(doc, op))
 			redo_stack.push(target);
 	}
+	notify();
 }
 
 template <typename Value, typename CharT>
@@ -462,7 +467,7 @@ void RichText<Value, CharT>::redo()
 			else
 			{
 				RedoOperation op(doc.id(), doc.stamp(), OperationID{doc.id(), item});
-				doc.redo(op);
+				applyLocal(doc, op);
 				undo_stack.push(item);
 			}
 		}
@@ -474,19 +479,21 @@ void RichText<Value, CharT>::redo()
 	else
 	{
 		RedoOperation op(doc.id(), doc.stamp(), OperationID{doc.id(), target});
-		if (doc.redo(op))
+		if (applyLocal(doc, op))
 			undo_stack.push(target);
 	}
+	notify();
 }
 
 template <typename Value, typename CharT>
 size_t RichText<Value, CharT>::undoSpecific(OperationID opID)
 {
 	UndoOperation op(doc.id(), doc.stamp(), opID);
-	if (!doc.undo(op))
+	if (!applyLocal(doc, op))
 		return 0;
 	undo_stack.push(op.stamp);
 	redo_stack = {};
+	notify();
 	return op.stamp;
 }
 
@@ -494,10 +501,11 @@ template <typename Value, typename CharT>
 size_t RichText<Value, CharT>::redoSpecific(OperationID opID)
 {
 	RedoOperation op(doc.id(), doc.stamp(), opID);
-	if (!doc.redo(op))
+	if (!applyLocal(doc, op))
 		return 0;
 	undo_stack.push(op.stamp);
 	redo_stack = {};
+	notify();
 	return op.stamp;
 }
 
@@ -516,13 +524,16 @@ ReplicaID RichText<Value, CharT>::origin() const
 template <typename Value, typename CharT>
 bool RichText<Value, CharT>::apply(const Operation &op)
 {
-	return doc.apply(op);
+	bool accepted = doc.apply(op, patch());
+	notify();
+	return accepted;
 }
 
 template <typename Value, typename CharT>
 void RichText<Value, CharT>::apply(const std::vector<std::unique_ptr<Operation>> &ops)
 {
-	doc.apply(ops);
+	doc.apply(ops, patch());
+	notify();
 }
 
 template <typename Value, typename CharT>
