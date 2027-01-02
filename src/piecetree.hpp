@@ -155,16 +155,6 @@ struct Piece
 		return tombStone && !(*tombStone < *seg);
 	}
 
-	void inheritFromLeft(const Piece &left)
-	{
-		// Closed right anchors stay with the last character on the left.
-		// At such a boundary an older deletion may still span the gap.
-		tombStone = left.tombStone;
-		const StoredAnchor end(left.seg, static_cast<int32_t>(left.seg_offset + left.len));
-		while (tombStone && tombStone->right->anchor == end)
-			tombStone = tombStone->right->old;
-	}
-
 	PieceInfo size() const
 	{
 		return {.total = static_cast<size_t>(len),
@@ -448,7 +438,12 @@ public:
 		{
 			auto left = piece_it;
 			--left;
-			new_node.inheritFromLeft(*left);
+			// Skip deletions ending here. An older deletion may still span the gap.
+			new_node.tombStone = left->tombStone;
+			const StoredAnchor end(left->seg, static_cast<int32_t>(left->seg_offset + left->len));
+			if (new_node.tombStone && new_node.tombStone->end == end)
+				new_node.tombStone = new_node.tombStone->right->old;
+			assert(!new_node.tombStone || new_node.tombStone->end != end);
 		}
 		piece_it = this->insertBefore(piece_it, std::move(new_node));
 		if (segment->isObject())

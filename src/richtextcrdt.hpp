@@ -2,7 +2,6 @@
 
 #include "textcrdt.hpp"
 
-#include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
 
@@ -16,71 +15,43 @@ private:
 	static_assert(std::is_copy_constructible_v<Value>, "Style values must be copy constructible");
 	std::unordered_map<StyleKey, std::unique_ptr<RangeTree<4>>> styles;
 
-	void refreshFormatRange(const RangeTree<4> &tree, StoredRangeOp *target, ViewPatch *patch)
+	struct FormatUpdater
 	{
-		auto it = RangeTree<4>::Iterator(target->left);
-		StoredRangeOp *winner = tree.winnerBefore(it);
-		const StoredAnchor *dirty = nullptr;
-		for (;; ++it)
+		const RichTextCRDT &doc;
+		StyleKey key;
+		ViewPatch *patch;
+
+		void operator()(RangeTag *left, RangeTag *right, StoredRangeOp *) const
 		{
-			if (it->status == TagStatus::Active)
-			{
-				if (it->is_left)
-				{
-					if (winner == nullptr || *winner < *it->cur)
-						winner = it->cur;
-				}
-				else if (winner == it->cur)
-				{
-					assert(it->old.isGood());
-					if (!it->old.isGood())
-						throw std::logic_error("style tag is missing its fallback operation");
-					winner = it->old;
-				}
-			}
-			// Resolve only the boundaries of contiguous changed spans. Equal
-			// positions and hidden spans collapse when mapped to visible offsets.
 			if (patch)
-			{
-				const bool changed = it->winner != winner && &*it != target->right;
-				if (changed && !dirty)
-					dirty = &it->anchor;
-				else if (!changed && dirty)
-				{
-					patch->invalidate(target->styleType(), Base::piece_tree.visibleOffset(*dirty),
-									  Base::piece_tree.visibleOffset(it->anchor));
-					dirty = nullptr;
-				}
-			}
-			it->winner = winner;
-			if (&*it == target->right)
-				break;
+				patch->invalidate(key, doc.piece_tree.visibleOffset(left->anchor()),
+								  doc.piece_tree.visibleOffset(right->anchor()));
 		}
-	}
+	};
 
 	void redoFormat(RangeTree<4> &tree, StoredRangeOp *target, size_t left_offset, size_t right_offset, ViewPatch *patch)
 	{
-		assert(target->left->status == TagStatus::Undone && target->right->status == TagStatus::Undone);
+		tree.apply(target, Base::piece_tree, left_offset, right_offset);
 		// Read the inside of each boundary while the target is still inactive.
 		tree.seedOld(target->left, tree.winnerAt(left_offset, Base::piece_tree, true));
 		tree.seedOld(target->right, tree.winnerAt(right_offset, Base::piece_tree, false));
-		tree.redoRangeOp(target);
-		refreshFormatRange(tree, target, patch);
+		tree.redoRangeOp(target, FormatUpdater{*this, target->styleType(), patch});
 	}
 
 	void redoFormat(StoredRangeOp *op, ViewPatch *patch)
 	{
 		// Text edits since undo may have moved both anchors.
-		redoFormat(*styles.at(op->styleType()), op, Base::piece_tree.historyOffset(op->left->anchor),
-				   Base::piece_tree.historyOffset(op->right->anchor), patch);
+		redoFormat(*styles.at(op->styleType()), op, Base::piece_tree.historyOffset(op->begin),
+				   Base::piece_tree.historyOffset(op->end), patch);
 	}
 
 	void undoFormat(StoredRangeOp *op, ViewPatch *patch)
 	{
 		auto &tree = *styles.at(op->styleType());
-		for (auto *covered : tree.undoRangeOp(op))
-			tree.redoRangeOp(covered);
-		refreshFormatRange(tree, op, patch);
+		// Reactivation can only change spans already invalidated by removing op.
+		for (auto *covered : tree.undoRangeOp(op, FormatUpdater{*this, op->styleType(), patch}))
+			tree.redoRangeOp(covered, [](RangeTag *, RangeTag *, StoredRangeOp *) {});
+		tree.removeTags(op);
 	}
 
 protected:
@@ -105,7 +76,7 @@ protected:
 		{
 			const auto &stored = static_cast<const StoredFormat<Value> &>(op);
 			return std::make_unique<Formatting<Value>>(id, op.stamp, stored.key,
-													   FormatRange(stored.left->anchor.toAnchor(), stored.right->anchor.toAnchor()), stored.value);
+													   FormatRange(stored.begin.toAnchor(), stored.end.toAnchor()), stored.value);
 		}
 		default:
 			return Base::exportOp(op);
@@ -220,14 +191,8 @@ public:
 		auto &tree = styles[op.key];
 		if (!tree)
 			tree = std::make_unique<RangeTree<4>>();
-		auto [left_it, right_it] = tree->apply(
-			RangeTag(true, begin, stored_op), RangeTag(false, end, stored_op), Base::piece_tree,
-			left_offset, right_offset);
-		stored_op->left = &*left_it;
-		stored_op->right = &*right_it;
-		left_it->winner = tree->winnerBefore(left_it);
-		right_it->winner = tree->winnerBefore(right_it);
-
+		stored_op->begin = begin;
+		stored_op->end = end;
 		redoFormat(*tree, stored_op, left_offset, right_offset, patch);
 		return true;
 	}

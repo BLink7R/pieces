@@ -3,7 +3,6 @@
 #include "piecetree.hpp"
 
 #include <algorithm>
-#include <type_traits>
 #include <unordered_set>
 #include <vector>
 
@@ -27,13 +26,24 @@ public:
 
 	// The caller supplies history offsets and prepares any required piece boundaries.
 	template <typename PieceTree>
-	auto apply(RangeTag left, RangeTag right, const PieceTree &piece_tree,
-			   size_t left_offset, size_t right_offset)
+	void apply(StoredRangeOp *op, const PieceTree &piece_tree, size_t left_offset, size_t right_offset)
 	{
-		assert(left_offset < right_offset);
-		auto begin = addTag(left, piece_tree, left_offset);
-		auto end = addTag(right, piece_tree, right_offset);
-		return std::make_pair(begin, end);
+		assert(!op->left && !op->right && left_offset < right_offset);
+		op->left = &*addTag(RangeTag(true, op), piece_tree, left_offset);
+		op->right = &*addTag(RangeTag(false, op), piece_tree, right_offset);
+		// Both events are inactive until redo. Seed in order in case they are adjacent.
+		op->left->winner = winnerBefore(Iterator(op->left));
+		op->right->winner = winnerBefore(Iterator(op->right));
+	}
+
+	// Call after reactivating covered operations and refreshing any cached winners.
+	void removeTags(StoredRangeOp *op)
+	{
+		assert(op->left && op->right);
+		assert(op->left->status == TagStatus::Undone && op->right->status == TagStatus::Undone);
+		this->erase(Iterator(op->left));
+		this->erase(Iterator(op->right));
+		op->left = op->right = nullptr;
 	}
 
 	StoredRangeOp *winnerBefore(Iterator it) const
@@ -42,24 +52,6 @@ public:
 			return nullptr;
 		--it;
 		return it->winner;
-	}
-
-	template <typename PieceTree>
-	Iterator lowerBound(size_t history_offset, const PieceTree &piece_tree) const
-	{
-		return Base::lowerBound(history_offset, [&piece_tree](const RangeTag &tag, size_t offset)
-		{
-			return piece_tree.historyOffset(tag.anchor) < offset;
-		});
-	}
-
-	template <typename PieceTree>
-	Iterator upperBound(size_t history_offset, const PieceTree &piece_tree) const
-	{
-		return Base::upperBound(history_offset, [&piece_tree](size_t offset, const RangeTag &tag)
-		{
-			return offset < piece_tree.historyOffset(tag.anchor);
-		});
 	}
 
 	// W+(offset) when include_at_offset is true, W-(offset) otherwise.
@@ -72,6 +64,24 @@ public:
 		return winnerBefore(it);
 	}
 
+	template <typename PieceTree>
+	Iterator lowerBound(size_t history_offset, const PieceTree &piece_tree) const
+	{
+		return Base::lowerBound(history_offset, [&piece_tree](const RangeTag &tag, size_t offset)
+		{
+			return piece_tree.historyOffset(tag.anchor()) < offset;
+		});
+	}
+
+	template <typename PieceTree>
+	Iterator upperBound(size_t history_offset, const PieceTree &piece_tree) const
+	{
+		return Base::upperBound(history_offset, [&piece_tree](size_t offset, const RangeTag &tag)
+		{
+			return offset < piece_tree.historyOffset(tag.anchor());
+		});
+	}
+
 	// A winner sharing this endpoint does not cross it. Use its fallback
 	// on the same side; leave Bad for the tag scan if the candidate is newer.
 	void seedOld(RangeTag *tag, StoredRangeOp *winner)
@@ -79,7 +89,7 @@ public:
 		if (winner)
 		{
 			const auto *side = tag->is_left ? winner->left : winner->right;
-			if (side->anchor == tag->anchor)
+			if (side->anchor() == tag->anchor())
 			{
 				assert(side->status == TagStatus::Active && side->old.isGood());
 				winner = side->old;
@@ -91,18 +101,56 @@ public:
 			tag->old.setBad();
 	}
 
-	void redoRangeOp(StoredRangeOp *stored_op)
+private:
+	// Even coincident tags need their own winner. Publish only changed runs,
+	// splitting a run when undo restores a different operation (possibly null).
+	struct ChangedSpans
+	{
+		RangeTag *first = nullptr;
+
+		template <typename Visit>
+		void flush(RangeTag *end, Visit &visit)
+		{
+			if (first && first->anchor() != end->anchor())
+				visit(first, end, first->winner);
+			first = nullptr;
+		}
+
+		template <typename Visit>
+		void update(RangeTag *left, StoredRangeOp *winner, bool changed, Visit &visit)
+		{
+			if (first && (!changed || first->winner != winner))
+				flush(left, visit);
+			if (changed)
+			{
+				left->winner = winner;
+				if (!first)
+					first = left;
+			}
+		}
+	};
+
+public:
+	// Visit maximal changed spans in tag order with their new winner.
+	template <typename Visit>
+	void redoRangeOp(StoredRangeOp *stored_op, Visit &&visit)
 	{
 		auto left_it = Iterator(stored_op->left);
 		auto right_it = Iterator(stored_op->right);
 		bool has_across = false;
 		auto first_across = left_it;
 		auto last_across = right_it;
-		// find and update all acrossing tags
+		// Only the forward scan visits spans. The old-pointer repairs below do not.
 		auto it = left_it;
-		for (++it; it != right_it; ++it)
+		ChangedSpans changes;
+		auto *prev = stored_op->left;
+		for (++it;; ++it)
 		{
 			RangeTag *tag = &*it;
+			changes.update(prev, stored_op, !prev->winner || *prev->winner < *stored_op, visit);
+			if (it == right_it)
+				break;
+			prev = tag;
 			if (tag->status == TagStatus::Undone || tag->status == TagStatus::UnUsed)
 				continue;
 			if ((tag->old == nullptr || *tag->old < *stored_op) && (*stored_op < *tag->cur))
@@ -115,6 +163,8 @@ public:
 				last_across = it;
 			}
 		}
+
+		changes.flush(stored_op->right, visit);
 
 		// update left and right tags
 		if (!has_across)
@@ -177,10 +227,10 @@ public:
 		assert(left_it->old.isGood() == right_it->old.isGood());
 	}
 
-	// Visit each span before processing its ending tag. The caller must
+	// Only spans previously won by stored_op change. The caller must
 	// reactivate returned operations in order, without seeding old again.
-	template <typename Visit = std::nullptr_t>
-	std::vector<StoredRangeOp *> undoRangeOp(StoredRangeOp *stored_op, Visit &&visit = nullptr)
+	template <typename Visit>
+	std::vector<StoredRangeOp *> undoRangeOp(StoredRangeOp *stored_op, Visit &&visit)
 	{
 		auto left_it = Iterator(stored_op->left);
 		auto right_it = Iterator(stored_op->right);
@@ -198,14 +248,15 @@ public:
 		std::vector<StoredRangeOp *> ops_covered;
 		StoredRangeOp *newest = left_it->old;
 		auto it = left_it;
+		ChangedSpans changes;
+		auto *prev = stored_op->left;
 		for (++it;; ++it)
 		{
-			if constexpr (!std::is_same_v<Visit, std::nullptr_t>)
-				visit(it->anchor, newest);
+			RangeTag *tag = &*it;
+			changes.update(prev, newest, prev->winner == stored_op, visit);
 			if (it == right_it)
 				break;
-			// update tags
-			RangeTag *tag = &*it;
+			prev = tag;
 			if (tag->status == TagStatus::Undone)
 				continue;
 			if (tag->status == TagStatus::UnUsed && *stored_op < *tag->cur)
@@ -253,6 +304,8 @@ public:
 			}
 		}
 
+		changes.flush(stored_op->right, visit);
+
 		// covered ops must be done from newest to oldest, as redoing older op can affect the `old` tag
 		std::sort(ops_covered.begin(), ops_covered.end(),
 				  [](StoredRangeOp *a, StoredRangeOp *b)
@@ -269,7 +322,7 @@ protected:
 		auto it = this->insert(std::move(tag),
 							   [&piece_tree, history_offset](const RangeTag &a, const RangeTag &b)
 		{
-			size_t a_offset = piece_tree.historyOffset(a.anchor);
+			size_t a_offset = piece_tree.historyOffset(a.anchor());
 			if (a_offset != history_offset)
 				return a_offset < history_offset;
 			// Each tree uses one range kind: opened for styles, closed for deletions.

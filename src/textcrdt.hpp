@@ -58,7 +58,7 @@ protected:
 		case OperationType::Delete:
 		{
 			const auto &del = static_cast<const StoredDeletion &>(op);
-			return std::make_unique<Deletion>(id, op.stamp, del.left->anchor.toAnchor(), del.right->anchor.toAnchor());
+			return std::make_unique<Deletion>(id, op.stamp, del.begin.toAnchor(), del.end.toAnchor());
 		}
 		case OperationType::Undo:
 			return std::make_unique<UndoOperation>(id, op.stamp, static_cast<const StoredUndo &>(op).target->operationID());
@@ -82,7 +82,7 @@ public:
 	}
 	TextCRDT(const TextCRDT &) = delete;
 	TextCRDT &operator=(const TextCRDT &) = delete;
-	TextCRDT(TextCRDT &&) = default;
+	TextCRDT(TextCRDT &&) noexcept = default;
 	TextCRDT &operator=(TextCRDT &&) = delete;
 
 	virtual ~TextCRDT() = default;
@@ -307,8 +307,10 @@ public:
 		if (!stored_op)
 			return false; // duplicate operation
 
-		addDeletionTags(stored_op, begin, end);
-
+		stored_op->begin = begin;
+		stored_op->end = end;
+		piece_tree.splitAt(begin);
+		piece_tree.splitAt(end);
 		redoDel(stored_op, patch);
 		return true;
 	}
@@ -415,47 +417,70 @@ protected:
 		}
 	}
 
-	// Deletion tags are aligned with piece boundaries. The skyline scan gives
-	// us a fallback for each span, including spans ending at a closed anchor.
+	// Keep pre-edit leaf keys until all covered operations have been reactivated.
+	// A gap between visits may contain arbitrarily many unchanged pieces.
 	struct DeletionUpdater
 	{
-		Iterator piece;
-		StoredDeletion *target;
+		PieceTree<4, CharT> &tree;
 		ViewPatch *patch;
-		size_t offset;
-		StoredAnchor last_closed_end{};
+		Iterator piece;
+		RangeTag *previousEnd = nullptr;
+		size_t removed = 0;
 		struct Candidate
 		{
 			Piece<CharT> *piece;
 			size_t offset;
 		};
 		std::vector<Candidate> restored;
+		std::vector<std::pair<Iterator, Iterator>> dirty;
 
-		DeletionUpdater(Iterator left, StoredDeletion *target, ViewPatch *patch)
-			: piece(left), target(target), patch(patch), offset(patch ? left.position().visible : 0) {}
+		DeletionUpdater(PieceTree<4, CharT> &tree, ViewPatch *patch)
+			: tree(tree), patch(patch), piece(tree.end()) {}
 
-		void operator()(const StoredAnchor &end, StoredRangeOp *fallback)
+		void operator()(RangeTag *left, RangeTag *right, StoredRangeOp *winner)
 		{
-			while (end.isReversed() ? piece->seg != end.seg || piece->seg_offset != end.segOffset()
-									: last_closed_end != end)
+			const auto &begin = left->anchor();
+			const auto &end = right->anchor();
+			if (previousEnd != left)
 			{
-				// Leaf keys still describe the pre-edit view until piece_tree.update().
-				const bool hidden = patch && piece.key().visible == 0;
-				if (patch && !hidden)
-					offset += piece->len;
-				if (piece->tombStone == target)
+				piece = tree.find(begin);
+				if (!begin.isReversed())
+					++piece; // a closed right endpoint lies after its piece
+			}
+			previousEnd = right;
+			auto start = piece;
+			bool visibilityChanged = false;
+			while (!end.isReversed() || piece->seg != end.seg || piece->seg_offset != end.segOffset())
+			{
+				const bool last = !end.isReversed() && piece->seg == end.seg &&
+								  piece->seg_offset + piece->len == end.segOffset();
+				piece->tombStone = winner;
+				const bool wasVisible = piece.key().visible != 0;
+				const bool visible = !piece->isRemoved();
+				if (wasVisible != visible)
 				{
-					piece->tombStone = fallback;
-					if (hidden && !piece->isRemoved())
-						restored.push_back({&*piece, offset});
+					visibilityChanged = true;
+					if (patch && wasVisible)
+					{
+						patch->splice(piece.position().visible - removed, piece->len, 0);
+						removed += piece->len;
+					}
+					else if (patch)
+						restored.push_back({&*piece, piece.position().visible});
 				}
-				if (!end.isReversed())
-					last_closed_end = StoredAnchor(piece->seg, static_cast<int32_t>(piece->seg_offset + piece->len));
 				++piece;
+				if (last)
+					break;
+			}
+			if (visibilityChanged)
+			{
+				if (!dirty.empty() && dirty.back().second == start)
+					dirty.back().second = piece;
+				else
+					dirty.emplace_back(start, piece);
 			}
 		}
 
-		// Reactivation only changes tombstones, so candidate addresses stay valid.
 		void finish()
 		{
 			size_t inserted = 0;
@@ -465,65 +490,39 @@ protected:
 					patch->splice(item.offset + inserted, 0, item.piece->len);
 					inserted += item.piece->len;
 				}
+			for (auto [begin, end] : dirty)
+			{
+				--end;
+				if (begin == end)
+					tree.update(begin);
+				else
+					tree.update(begin, end);
+			}
 		}
 	};
 
-	static void updateTombStones(StoredRangeOp *op, Iterator it, Iterator right, ViewPatch *patch)
-	{
-		size_t offset = patch ? it.position().visible : 0;
-		for (;; ++it)
-		{
-			const bool visible = patch && it.key().visible != 0;
-			if (!it->tombStone || *it->tombStone < *op)
-				it->tombStone = op;
-			if (visible)
-			{
-				if (it->isRemoved())
-					patch->splice(offset, it->len, 0);
-				else
-					offset += it->len;
-			}
-			if (it == right)
-				break;
-		}
-	}
-
-	// Both explicit deletions and undoing an insertion need whole-piece tombstones.
-	void addDeletionTags(StoredDeletion *op, const StoredAnchor &begin, const StoredAnchor &end)
-	{
-		const auto left_offset = piece_tree.splitAt(begin);
-		const auto right_offset = piece_tree.splitAt(end);
-		auto [left_it, right_it] = deletions.apply(
-			RangeTag(true, begin, op), RangeTag(false, end, op), piece_tree, left_offset, right_offset);
-		op->left = &*left_it;
-		op->right = &*right_it;
-	}
-
 	void redoDel(StoredDeletion *target, ViewPatch *patch)
 	{
-		assert(target->left->status == TagStatus::Undone && target->right->status == TagStatus::Undone);
-		auto left = piece_tree.find(target->left->anchor);
-		auto right = piece_tree.find(target->right->anchor);
+		auto left = piece_tree.find(target->begin);
+		auto right = piece_tree.find(target->end);
+		deletions.apply(target, piece_tree, left.position().total, right.position().total + right->len);
 		deletions.seedOld(target->left, left->tombStone);
 		deletions.seedOld(target->right, right->tombStone);
-		updateTombStones(target, left, right, patch);
-		deletions.redoRangeOp(target);
-		piece_tree.update(left, right);
+		DeletionUpdater updater(piece_tree, patch);
+		deletions.redoRangeOp(target, updater);
+		updater.finish();
 	}
 
 	void undoDel(StoredDeletion *target, ViewPatch *patch)
 	{
-		auto left = piece_tree.find(target->left->anchor);
-		auto right = piece_tree.find(target->right->anchor);
-		DeletionUpdater updater(left, target, patch);
+		DeletionUpdater updater(piece_tree, patch);
 		for (auto *op : deletions.undoRangeOp(target, updater))
 		{
-			// The skyline scan already seeded old. Do not publish temporary restorations.
-			updateTombStones(op, piece_tree.find(op->left->anchor), piece_tree.find(op->right->anchor), nullptr);
-			deletions.redoRangeOp(op);
+			// Restored spans are already in the pending index and view updates.
+			deletions.redoRangeOp(op, DeletionUpdater(piece_tree, nullptr));
 		}
+		deletions.removeTags(target);
 		updater.finish();
-		piece_tree.update(left, right);
 	}
 
 	void redoInsertion(StoredContent *target, ViewPatch *patch)
@@ -536,15 +535,12 @@ protected:
 	{
 		if (target->undo_del == nullptr)
 		{
-			auto stored_op = new StoredDeletion();
-			stored_op->replica = target->replica;
-			stored_op->stamp = target->stamp;
-
-			auto begin = StoredAnchor(target, -target->size);
-			auto end = StoredAnchor(target, target->size);
-			addDeletionTags(stored_op, begin, end);
-
-			target->undo_del.reset(stored_op);
+			auto op = std::make_unique<StoredDeletion>();
+			op->replica = target->replica;
+			op->stamp = target->stamp;
+			op->begin = StoredAnchor(target, -target->size);
+			op->end = StoredAnchor(target, target->size);
+			target->undo_del = std::move(op);
 		}
 		redoDel(target->undo_del.get(), patch);
 	}

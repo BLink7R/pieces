@@ -250,7 +250,7 @@ public:
 		//
 		// for (const auto& tag: deletions)
 		// {
-		// 	std::cout << piece_tree.historyOffset(tag.anchor) << " id " << tag.cur->replica << " offset " << tag.anchor.offset << "\n";
+		// 	std::cout << piece_tree.historyOffset(tag.anchor()) << " id " << tag.cur->replica << " offset " << tag.anchor().offset << "\n";
 		// }
 		for (const auto &replica : replicas)
 		{
@@ -263,11 +263,8 @@ public:
 					if (del->hasUndo())
 						continue;
 
-					auto &left = del->left->anchor;
-					auto &right = del->right->anchor;
-
-					size_t start = piece_tree.historyOffset(del->left->anchor);
-					size_t end = piece_tree.historyOffset(del->right->anchor);
+					size_t start = piece_tree.historyOffset(del->begin);
+					size_t end = piece_tree.historyOffset(del->end);
 
 					for (size_t k = start; k < end; ++k)
 					{

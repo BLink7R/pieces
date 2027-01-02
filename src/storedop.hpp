@@ -215,7 +215,7 @@ inline int32_t StoredAnchor::segOffset() const
 enum class TagStatus : uint8_t
 {
 	Active,
-	Undone,
+	Undone, // transient while inserting or removing a pair of tags
 	UnUsed,
 };
 
@@ -223,17 +223,18 @@ struct RangeTag
 {
 	bool is_left{true};
 	TagStatus status{TagStatus::Undone};
-	StoredAnchor anchor;
 	StoredRangeOp *cur{nullptr};
 	StatedPtr<StoredRangeOp> old{}; // bad status for unused, nullptr for initial status
-	StoredRangeOp *winner{nullptr}; // style op effective immediately after this tag
+	StoredRangeOp *winner{nullptr}; // winning range operation immediately after this tag
 
-	RangeTag(bool is_left, const StoredAnchor &anchor, StoredRangeOp *cur)
-		: is_left(is_left), anchor(anchor), cur(cur) {}
+	RangeTag(bool is_left, StoredRangeOp *cur) : is_left(is_left), cur(cur) {}
+	const StoredAnchor &anchor() const;
 };
 
 struct StoredRangeOp : public UndoRedoableOp
 {
+	// Anchors survive undo for export and redo. Only indexed operations have tags.
+	StoredAnchor begin, end;
 	RangeTag *left{nullptr};
 	RangeTag *right{nullptr};
 
@@ -244,6 +245,11 @@ struct StoredRangeOp : public UndoRedoableOp
 
 	virtual int styleType() const = 0;
 };
+
+inline const StoredAnchor &RangeTag::anchor() const
+{
+	return is_left ? cur->begin : cur->end;
+}
 
 struct StoredDeletion : public StoredRangeOp
 {

@@ -283,12 +283,83 @@ TEST(PlainTextTest, InsertUndoOnEOF)
 	EXPECT_EQ(doc.toString(), "bbb");
 }
 
+TEST(RangeTreeTest, VisitsOnlyChangedRunsAndSeparatesDifferentFallbacks)
+{
+	struct Probe : TextCRDT<char>
+	{
+		using TextCRDT<char>::piece_tree;
+	} doc;
+	ASSERT_TRUE(doc.insert(Insertion<char>(doc.id(), 2, doc.insertAnchor(0), "abcdefgh")));
+	auto *seg = doc.begin()->seg;
+	StoredDeletion older, newer, outer, hidden;
+	RangeTree<2> tree;
+	using Span = std::tuple<size_t, size_t, uint32_t>;
+	std::vector<Span> spans;
+	auto visit = [&](RangeTag *left, RangeTag *right, StoredRangeOp *winner)
+	{
+		spans.emplace_back(doc.piece_tree.historyOffset(left->anchor()),
+						   doc.piece_tree.historyOffset(right->anchor()), winner ? winner->stamp : 0);
+	};
+	auto apply = [&](StoredDeletion &op, uint32_t stamp, int begin, int end)
+	{
+		op.replica = seg->replica;
+		op.stamp = stamp;
+		op.begin = StoredAnchor(seg, begin - seg->size);
+		op.end = StoredAnchor(seg, end);
+		doc.piece_tree.splitAt(op.begin);
+		doc.piece_tree.splitAt(op.end);
+		tree.apply(&op, doc.piece_tree, begin, end);
+		tree.seedOld(op.left, tree.winnerAt(begin, doc.piece_tree, true));
+		tree.seedOld(op.right, tree.winnerAt(end, doc.piece_tree, false));
+		tree.redoRangeOp(&op, visit);
+	};
+	apply(older, 3, 1, 2);
+	apply(newer, 10, 4, 6);
+	spans.clear();
+	apply(outer, 6, 0, 8);
+	EXPECT_EQ(spans, (std::vector<Span>{{0, 4, 6}, {6, 8, 6}}));
+	spans.clear();
+	apply(hidden, 4, 4, 6);
+	EXPECT_TRUE(spans.empty());
+	EXPECT_EQ(hidden.left->winner, &newer);
+	EXPECT_TRUE(tree.undoRangeOp(&hidden, visit).empty());
+	tree.removeTags(&hidden);
+	EXPECT_TRUE(spans.empty());
+	EXPECT_TRUE(tree.undoRangeOp(&outer, visit).empty());
+	EXPECT_EQ(spans, (std::vector<Span>{{0, 1, 0}, {1, 2, 3}, {2, 4, 0}, {6, 8, 0}}));
+}
+
+TEST(ViewPatchTest, DeletionSkipsNewerRangeWithVisibleInsertion)
+{
+	PlainText<> doc;
+	doc.insert(0, "abcdef");
+	auto middle = doc.toClosedRange(2, 4);
+	auto whole = doc.toClosedRange(0, 6);
+	auto gap = doc.toAnchor(3);
+	auto author = generateReplicaID();
+	ASSERT_TRUE(doc.apply(Deletion(generateReplicaID(), 20, middle)));
+	ASSERT_TRUE(doc.apply(Insertion<char>(generateReplicaID(), 30, gap, "X")));
+	ASSERT_EQ(doc.toString(), "abXef");
+	std::vector<ViewPatch> events;
+	doc.onChange([&](const ViewPatch &patch) { events.push_back(patch); });
+	ASSERT_TRUE(doc.apply(Deletion(author, 10, whole)));
+	EXPECT_EQ(doc.toString(), "X");
+	EXPECT_EQ(doc.size(), 1u);
+	ASSERT_TRUE(doc.apply(UndoOperation(author, 31, {author, 10})));
+	EXPECT_EQ(doc.toString(), "abXef");
+	EXPECT_EQ(doc.size(), 5u);
+	ASSERT_EQ(events.size(), 2u);
+	EXPECT_EQ(events[0].splices, (std::vector<ViewPatch::Splice>{{0, 2, 0, 0}, {3, 2, 0, 1}}));
+	EXPECT_EQ(events[1].splices, (std::vector<ViewPatch::Splice>{{0, 0, 2, 0}, {1, 0, 2, 3}}));
+}
+
 TEST(PlainTextTest, UndoRangeVisitsEachPieceOnceAtSharedClosedEnd)
 {
 	struct Probe : TextCRDT<char>
 	{
 		using TextCRDT<char>::deletions;
 		using TextCRDT<char>::DeletionUpdater;
+		using TextCRDT<char>::piece_tree;
 	} doc;
 	ASSERT_TRUE(doc.insert(Insertion<char>(doc.id(), 2, doc.insertAnchor(0), "abcd")));
 	// Both inner deletions end after 'b'. Undoing the outer one restores [a][b][cd].
@@ -304,11 +375,13 @@ TEST(PlainTextTest, UndoRangeVisitsEachPieceOnceAtSharedClosedEnd)
 	ASSERT_EQ(target->stamp, outer.stamp);
 	using Visit = std::pair<uint32_t, uint32_t>; // segment offset, restored deletion stamp
 	std::vector<Visit> visits;
-	Probe::DeletionUpdater updater(doc.begin(), static_cast<StoredDeletion *>(target), nullptr);
-	doc.deletions.undoRangeOp(target, [&](const StoredAnchor &end, StoredRangeOp *newest)
+	Probe::DeletionUpdater updater(doc.piece_tree, nullptr);
+	doc.deletions.undoRangeOp(target, [&](RangeTag *left, RangeTag *right, StoredRangeOp *newest)
 	{
-		auto start = updater.piece;
-		updater(end, newest);
+		auto start = doc.piece_tree.find(left->anchor());
+		if (!left->anchor().isReversed())
+			++start;
+		updater(left, right, newest);
 		for (; start != updater.piece; ++start)
 			visits.emplace_back(start->seg_offset, start->tombStone ? start->tombStone->stamp : 0);
 	});
@@ -1147,6 +1220,32 @@ TEST(ViewPatchTest, StyleWinnersAndRemoteBatch)
 	peer.apply(doc.diff());
 	peer.apply(doc.diff());
 	EXPECT_EQ(events.size(), 3u);
+}
+
+TEST(ViewPatchTest, ReactivatedStylesOnlyInvalidatePreviouslyWinningSpans)
+{
+	RichText<int> doc;
+	doc.insert(0, "abcdef");
+	const auto outer = generateReplicaID();
+	const auto inner = generateReplicaID();
+	ASSERT_TRUE(doc.apply(Formatting<int>(outer, 20, 1, doc.toOpenedRange(0, 6), 7)));
+	ASSERT_TRUE(doc.apply(Formatting<int>(inner, 10, 1, doc.toOpenedRange(1, 5), 8)));
+	ASSERT_NE(doc.clearStyle(1, 2, 4), 0u);
+	std::vector<ViewPatch> patches;
+	doc.onChange([&](const ViewPatch &patch) { patches.push_back(patch); });
+	const std::vector<ViewPatch::StyleRange> expected{{1, 0, 2}, {1, 4, 6}};
+	ASSERT_TRUE(doc.apply(UndoOperation(outer, 30, {outer, 20})));
+	ASSERT_EQ(patches.size(), 1u);
+	EXPECT_EQ(patches.back().styles, expected);
+	EXPECT_FALSE(doc.explicitStyle(1, 0));
+	EXPECT_EQ(doc.explicitStyle(1, 1), 8);
+	EXPECT_FALSE(doc.explicitStyle(1, 2));
+	EXPECT_EQ(doc.explicitStyle(1, 4), 8);
+	ASSERT_TRUE(doc.apply(RedoOperation(outer, 31, {outer, 20})));
+	ASSERT_EQ(patches.size(), 2u);
+	EXPECT_EQ(patches.back().styles, expected);
+	EXPECT_EQ(doc.explicitStyle(1, 1), 7);
+	EXPECT_FALSE(doc.explicitStyle(1, 3));
 }
 
 TEST(ViewPatchTest, LocalOperationsWithoutVisibleEffect)

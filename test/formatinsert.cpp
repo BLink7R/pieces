@@ -362,6 +362,7 @@ struct FormatProbe : RichTextCRDT<int>
 	using Base = RichTextCRDT<int>;
 	using Base::Base;
 	using Base::formatTrees;
+	using Base::deletions;
 
 	size_t pieceCount() const
 	{
@@ -442,6 +443,88 @@ TEST(FormatInsertionTest, OnlyDeletionSplitsAtRangeBoundaries)
 	EXPECT_EQ(doc.toString(), "abef");
 }
 
+TEST(FormatInsertionTest, DetachedRangesExportAndRedoAfterTextEdits)
+{
+	FormatProbe doc;
+	ASSERT_TRUE(doc.insert(Insertion<char>(doc.id(), doc.stamp(), doc.insertAnchor(0), "abcdef")));
+	const OperationID style{doc.id(), doc.stamp()};
+	ASSERT_TRUE(doc.paint(1, 1, 5, 7));
+	const OperationID deletion{doc.id(), doc.stamp()};
+	ASSERT_TRUE(doc.del(Deletion(doc.id(), deletion.stamp, doc.reversedAnchor(2), doc.anchor(4))));
+	auto *format = doc.formatTrees().at(1)->begin()->cur;
+	auto *del = doc.deletions.begin()->cur;
+	for (auto target : {style, deletion})
+		ASSERT_TRUE(doc.undo(UndoOperation(doc.id(), doc.stamp(), target)));
+	for (auto *op : {format, del})
+	{
+		EXPECT_EQ(op->left, nullptr);
+		EXPECT_EQ(op->right, nullptr);
+	}
+	EXPECT_EQ(doc.deletions.size(), 0u);
+	EXPECT_TRUE(doc.winners(1).empty());
+	ASSERT_TRUE(doc.insert(Insertion<char>(doc.id(), doc.stamp(), doc.insertAnchor(3), "X")));
+	FormatProbe peer(doc.origin());
+	peer.apply(doc.diff({}));
+	EXPECT_EQ(peer.toString(), "abcXdef");
+	EXPECT_EQ(peer.deletions.size(), 0u);
+	EXPECT_TRUE(peer.winners(1).empty());
+
+	for (auto target : {style, deletion})
+	{
+		ASSERT_TRUE(doc.redo(RedoOperation(doc.id(), doc.stamp(), target)));
+		ASSERT_TRUE(doc.redo(RedoOperation(doc.id(), doc.stamp(), target)));
+	}
+	peer.apply(doc.diff(peer.frontline()));
+	for (auto *copy : {&doc, &peer})
+	{
+		EXPECT_EQ(copy->toString(), "abXef");
+		EXPECT_EQ(copy->deletions.size(), 2u);
+		EXPECT_EQ(copy->winners(1).size(), 2u);
+		EXPECT_FALSE(copy->explicitStyle(1, 0));
+		EXPECT_EQ(copy->explicitStyle(1, 2), 7);
+		EXPECT_FALSE(copy->explicitStyle(1, 4));
+	}
+}
+
+TEST(FormatInsertionTest, SyntheticDeletionReusesHistoryWithoutAccumulatingTags)
+{
+	FormatProbe doc;
+	const OperationID insertion{doc.id(), doc.stamp()};
+	ASSERT_TRUE(doc.insert(Insertion<char>(doc.id(), insertion.stamp, doc.insertAnchor(0), "abc")));
+	for (int i = 0; i < 20; ++i)
+	{
+		ASSERT_TRUE(doc.undo(UndoOperation(doc.id(), doc.stamp(), insertion)));
+		ASSERT_TRUE(doc.undo(UndoOperation(doc.id(), doc.stamp(), insertion)));
+		EXPECT_EQ(doc.deletions.size(), 2u);
+		EXPECT_EQ(doc.toString(), "");
+		ASSERT_TRUE(doc.redo(RedoOperation(doc.id(), doc.stamp(), insertion)));
+		EXPECT_EQ(doc.deletions.size(), 0u);
+		EXPECT_EQ(doc.toString(), "abc");
+	}
+}
+
+TEST(FormatInsertionTest, CoveredTagsStayIndexedUntilExplicitUndo)
+{
+	FormatProbe doc;
+	ASSERT_TRUE(doc.insert(Insertion<char>(doc.id(), doc.stamp(), doc.insertAnchor(0), "abcdef")));
+	const OperationID outer{doc.id(), 10};
+	ASSERT_TRUE(doc.format(Formatting<int>(outer.replica, outer.stamp, 1,
+		FormatRange(doc.reversedAnchor(0), doc.reversedAnchor(6)), 7)));
+	const OperationID inner{generateReplicaID(), 3};
+	ASSERT_TRUE(doc.format(Formatting<int>(inner.replica, inner.stamp, 1,
+		FormatRange(doc.reversedAnchor(1), doc.reversedAnchor(5)), 8)));
+	auto tags = doc.winners(1);
+	ASSERT_EQ(tags.size(), 4u);
+	EXPECT_EQ(tags[1].status, TagStatus::UnUsed);
+	ASSERT_TRUE(doc.undo(UndoOperation(doc.id(), doc.stamp(), inner)));
+	EXPECT_EQ(doc.winners(1).size(), 2u);
+	ASSERT_TRUE(doc.undo(UndoOperation(doc.id(), doc.stamp(), outer)));
+	EXPECT_TRUE(doc.winners(1).empty());
+	EXPECT_FALSE(doc.explicitStyle(1, 2));
+	ASSERT_TRUE(doc.redo(RedoOperation(doc.id(), doc.stamp(), inner)));
+	EXPECT_EQ(doc.explicitStyle(1, 2), 8);
+}
+
 TEST(FormatInsertionTest, WinnerTracksCoincidentEndpointsAcrossUndo)
 {
 	FormatProbe doc;
@@ -451,7 +534,6 @@ TEST(FormatInsertionTest, WinnerTracksCoincidentEndpointsAcrossUndo)
 	ASSERT_TRUE(doc.paint(1, 1, 4, 3)); // stamp 5
 	using W = FormatProbe::Winner;
 	const auto active = TagStatus::Active;
-	const auto undone = TagStatus::Undone;
 	const std::vector<W> activeWinners{
 		{true, 3, 3, active}, {true, 5, 5, active}, {true, 4, 5, active},
 		{false, 4, 5, active}, {false, 5, 3, active}, {false, 3, 0, active}};
@@ -459,8 +541,8 @@ TEST(FormatInsertionTest, WinnerTracksCoincidentEndpointsAcrossUndo)
 
 	ASSERT_TRUE(doc.undo(UndoOperation(doc.id(), doc.stamp(), {doc.id(), 5})));
 	EXPECT_EQ(doc.winners(1), (std::vector<W>{
-		{true, 3, 3, active}, {true, 5, 3, undone}, {true, 4, 4, active},
-		{false, 4, 3, active}, {false, 5, 3, undone}, {false, 3, 0, active}}));
+		{true, 3, 3, active}, {true, 4, 4, active},
+		{false, 4, 3, active}, {false, 3, 0, active}}));
 	EXPECT_EQ(doc.explicitStyle(1, 0), 1);
 	EXPECT_EQ(doc.explicitStyle(1, 1), 2);
 	EXPECT_EQ(doc.explicitStyle(1, 3), 2);
@@ -496,16 +578,17 @@ TEST(FormatInsertionTest, EqualStampWinnersSpanMultipleLeaves)
 	{
 		SCOPED_TRACE(top);
 		const auto &tree = *doc.formatTrees().at(0);
-		ASSERT_EQ(tree.size(), 2 * count);
+		const int enabled = top + 1;
+		ASSERT_EQ(tree.size(), 2 * enabled);
 		int event = 0;
 		for (const auto &tag : tree)
 		{
-			const bool left = event < count;
-			const int author = left ? count - 1 - event : event - count;
+			const bool left = event < enabled;
+			const int author = left ? top - event : event - enabled;
 			EXPECT_EQ(tag.is_left, left);
 			EXPECT_EQ(tag.cur->replica->id, authors[author]);
 			// Left events run newest first; right events run oldest first.
-			if (left ? author <= top : author < top)
+			if (left || author < top)
 			{
 				ASSERT_NE(tag.winner, nullptr);
 				EXPECT_EQ(tag.winner->replica->id, authors[top]);
